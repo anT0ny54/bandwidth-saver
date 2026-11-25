@@ -373,6 +373,17 @@
     });
   }
 
+  // A lazy loader can copy data-srcset into srcset after a separate srcset
+  // original was saved. Prefer the regular srcset original only when it still
+  // describes the current candidates; otherwise try the independent lazy
+  // original instead of allowing a stale marker to shadow the valid fallback.
+  function matchingOriginalSrcset(current, primary, fallback) {
+    if (primary && proxySrcsetMatchesOriginal(current, primary)) return primary;
+    if (fallback && fallback !== primary &&
+        proxySrcsetMatchesOriginal(current, fallback)) return fallback;
+    return null;
+  }
+
   function rememberLazyAttribute(el, name, value) {
     let originals = originalLazyAttributes.get(el);
     if (!originals) {
@@ -387,8 +398,12 @@
     if (!originals) return;
     for (const [name, original] of originals) {
       const current = el.getAttribute(name);
-      // A newer non-proxy value belongs to the page and must not be replaced.
-      if (containsProxyUrl(current)) setIfChanged(el, name, current, original);
+      // Restore only the proxy URL built from this exact saved source. A page
+      // can reuse an image element for an unrelated wsrv.nl URL; host-only
+      // matching would otherwise replace that newer value with stale content.
+      if (proxyUrlMatchesOriginal(current, original)) {
+        setIfChanged(el, name, current, original);
+      }
     }
     originalLazyAttributes.delete(el);
   }
@@ -401,19 +416,28 @@
     if (!el || el.nodeType !== 1) return;
     const originalAttr = isSrcset ? ORIGINAL_SRCSET_ATTR : ORIGINAL_SRC_ATTR;
     const currentAttr = isSrcset ? "srcset" : "src";
-    const lazyValue = !isSrcset &&
-      LAZY_ATTRS.some(attr => containsProxyUrl(el.getAttribute(attr)));
-    if (containsProxyUrl(el.getAttribute(currentAttr), isSrcset) || lazyValue) return;
-    el.removeAttribute(originalAttr);
+    const original = el.getAttribute(originalAttr);
+    const current = el.getAttribute(currentAttr);
+    const currentMatches = isSrcset
+      ? proxySrcsetMatchesOriginal(current, original)
+      : proxyUrlMatchesOriginal(current, original);
+    let hasLazyFallback = false;
     if (!isSrcset) {
       const originals = originalLazyAttributes.get(el);
       if (originals) {
-        for (const name of originals.keys()) {
-          if (!containsProxyUrl(el.getAttribute(name))) originals.delete(name);
+        // Prune stale entries even when another lazy attribute is still live;
+        // a reusable image element should retain only its current fallbacks.
+        for (const [name, saved] of originals) {
+          if (proxyUrlMatchesOriginal(el.getAttribute(name), saved)) {
+            hasLazyFallback = true;
+          } else {
+            originals.delete(name);
+          }
         }
         if (!originals.size) originalLazyAttributes.delete(el);
       }
     }
+    if (!currentMatches && !hasLazyFallback) el.removeAttribute(originalAttr);
   }
 
   function restoreOriginalImage(el) {
@@ -441,24 +465,29 @@
     const currentSrc = el.getAttribute("src") || "";
     const currentSrcset = el.getAttribute("srcset") || "";
     const currentDataSrcset = el.getAttribute("data-srcset") || "";
-    const failedProxySrc = containsProxyUrl(currentSrc);
-    const failedProxySrcset = containsProxyUrl(currentSrcset, true);
-    const failedProxyDataSrcset = containsProxyUrl(currentDataSrcset, true);
-    const lazyOriginals = originalLazyAttributes.get(el);
-    const hasLazyFallback = !!lazyOriginals &&
-      Array.from(lazyOriginals.keys()).some(name => containsProxyUrl(el.getAttribute(name)));
-    if (!failedProxySrc && !failedProxySrcset && !failedProxyDataSrcset && !hasLazyFallback) {
-      return false;
-    }
-
     const originalSrc = el.getAttribute(ORIGINAL_SRC_ATTR);
     const originalSrcset = el.getAttribute(ORIGINAL_SRCSET_ATTR);
     const originalDataSrcset = el.getAttribute(ORIGINAL_DATA_SRCSET_ATTR);
+    const failedProxySrc = proxyUrlMatchesOriginal(currentSrc, originalSrc);
+    const matchingSrcsetOriginal = matchingOriginalSrcset(
+      currentSrcset, originalSrcset, originalDataSrcset
+    );
+    const failedProxySrcset = !!matchingSrcsetOriginal;
+    const failedProxyDataSrcset = proxySrcsetMatchesOriginal(
+      currentDataSrcset, originalDataSrcset
+    );
+    const lazyOriginals = originalLazyAttributes.get(el);
+    const hasLazyFallback = !!lazyOriginals &&
+      Array.from(lazyOriginals).some(([name, original]) =>
+        proxyUrlMatchesOriginal(el.getAttribute(name), original));
+    if (!failedProxySrc && !failedProxySrcset && !failedProxyDataSrcset && !hasLazyFallback) {
+      return false;
+    }
     const src = failedProxySrc ? originalSrc : null;
     // A lazy-loader may have copied the proxied data-srcset into srcset. In
     // that case its saved original is the correct srcset fallback, but only
     // when srcset itself still contains a proxy URL.
-    const srcset = failedProxySrcset ? (originalSrcset || originalDataSrcset) : null;
+    const srcset = matchingSrcsetOriginal;
     // Never overwrite a newer, non-proxy data-srcset merely because srcset
     // still needs restoration from the saved lazy fallback.
     const dataSrcset = failedProxyDataSrcset ? originalDataSrcset : null;
@@ -656,8 +685,12 @@
           el.setAttribute(ORIGINAL_DATA_SRCSET_ATTR, dss);
         }
         setIfChanged(el, "data-srcset", dss, rewritten);
-      } else if (!containsProxyUrl(dss, true) &&
-                 !containsProxyUrl(el.getAttribute("srcset"), true)) {
+      } else if (!proxySrcsetMatchesOriginal(
+                   dss, el.getAttribute(ORIGINAL_DATA_SRCSET_ATTR)
+                 ) &&
+                 !proxySrcsetMatchesOriginal(
+                   el.getAttribute("srcset"), el.getAttribute(ORIGINAL_DATA_SRCSET_ATTR)
+                 )) {
         el.removeAttribute(ORIGINAL_DATA_SRCSET_ATTR);
       }
     }
@@ -877,17 +910,18 @@
     const currentSrc = el.getAttribute("src");
     const currentSrcset = el.getAttribute("srcset");
     const currentDataSrcset = el.getAttribute("data-srcset");
-    if (originalSrc && containsProxyUrl(currentSrc)) {
+    if (originalSrc && proxyUrlMatchesOriginal(currentSrc, originalSrc)) {
       setIfChanged(el, "src", currentSrc, originalSrc);
     }
-    if (containsProxyUrl(currentSrcset, true)) {
-      // Some lazy loaders copy the already-proxied data-srcset into srcset.
-      // Its original is still usable even when no independent srcset marker
-      // exists, because the prehook correctly skipped the proxy URL itself.
-      const srcsetFallback = originalSrcset || originalDataSrcset;
-      if (srcsetFallback) setIfChanged(el, "srcset", currentSrcset, srcsetFallback);
-    }
-    if (originalDataSrcset && containsProxyUrl(currentDataSrcset, true)) {
+    // Some lazy loaders copy data-srcset into srcset. Check both saved
+    // originals independently so a stale regular-srcset marker cannot hide
+    // the exact lazy fallback that still matches the current proxy candidates.
+    const srcsetFallback = matchingOriginalSrcset(
+      currentSrcset, originalSrcset, originalDataSrcset
+    );
+    if (srcsetFallback) setIfChanged(el, "srcset", currentSrcset, srcsetFallback);
+    if (originalDataSrcset &&
+        proxySrcsetMatchesOriginal(currentDataSrcset, originalDataSrcset)) {
       setIfChanged(el, "data-srcset", currentDataSrcset, originalDataSrcset);
     }
     restoreLazyAttributes(el);
@@ -936,12 +970,20 @@
       }
 
       const originalSrcset = el.getAttribute(ORIGINAL_SRCSET_ATTR);
+      const originalDataSrcset = el.getAttribute(ORIGINAL_DATA_SRCSET_ATTR);
       const currentSrcset = el.getAttribute("srcset");
+      // A lazy loader can copy the proxied data-srcset into srcset without
+      // changing data-srcset itself. In that case there is no independent
+      // ORIGINAL_SRCSET_ATTR, but the separately saved data-srcset original
+      // still identifies the exact proxy candidates that must be restored
+      // before rebuilding with the real settings.
       if (originalSrcset && proxySrcsetMatchesOriginal(currentSrcset, originalSrcset)) {
         setIfChanged(el, "srcset", currentSrcset, originalSrcset);
+      } else if (originalDataSrcset &&
+                 proxySrcsetMatchesOriginal(currentSrcset, originalDataSrcset)) {
+        setIfChanged(el, "srcset", currentSrcset, originalDataSrcset);
       }
 
-      const originalDataSrcset = el.getAttribute(ORIGINAL_DATA_SRCSET_ATTR);
       const currentDataSrcset = el.getAttribute("data-srcset");
       if (originalDataSrcset &&
           proxySrcsetMatchesOriginal(currentDataSrcset, originalDataSrcset)) {
@@ -1066,16 +1108,14 @@
           } else if (m.attributeName === "data-srcset") {
             // Keep the saved lazy fallback while either attribute still carries
             // the proxy URL it belongs to; discard it after both move away.
-            if (!containsProxyUrl(t.getAttribute("data-srcset"), true) &&
-                !containsProxyUrl(t.getAttribute("srcset"), true)) {
+            const original = t.getAttribute(ORIGINAL_DATA_SRCSET_ATTR);
+            if (!proxySrcsetMatchesOriginal(t.getAttribute("data-srcset"), original) &&
+                !proxySrcsetMatchesOriginal(t.getAttribute("srcset"), original)) {
               t.removeAttribute(ORIGINAL_DATA_SRCSET_ATTR);
             }
           } else {
-            const originals = originalLazyAttributes.get(t);
-            if (originals && !containsProxyUrl(t.getAttribute(m.attributeName))) {
-              originals.delete(m.attributeName);
-              if (!originals.size) originalLazyAttributes.delete(t);
-            }
+            // clearStaleOriginal also prunes each stale lazy fallback, so a
+            // separate per-attribute cleanup here would repeat the same scan.
             clearStaleOriginal(t, false);
           }
         } else if (t.tagName === "LINK" &&

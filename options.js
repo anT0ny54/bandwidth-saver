@@ -110,38 +110,60 @@ function renderStats(stats = {}) {
 
 // ── Preset helpers ────────────────────────────────────────────────────────────
 
-// Quality presets: highlight the button whose value matches, or none for custom.
-// keepTypedValue leaves a custom field alone while the user is editing it, so a
-// change that arrives from another page cannot erase their unsaved input.
+// Highlights the preset whose value matches q (none when q matches no preset).
+// The highlight always reflects the value readQuality()/readWidth() will use.
+function highlightQuality(q) {
+  qualityPresets.forEach(b => {
+    const on = Number(b.dataset.q) === Number(q);
+    b.classList.toggle("active", on);
+    b.setAttribute("aria-pressed", String(on));
+  });
+}
+
+function highlightWidth(w) {
+  widthPresets.forEach(b => {
+    const on = Number(b.dataset.w) === Number(w);
+    b.classList.toggle("active", on);
+    b.setAttribute("aria-pressed", String(on));
+  });
+}
+
+// Quality: presets highlight their value, or none for custom. keepTypedValue
+// leaves a custom field alone while the user is editing it, so a change that
+// arrives from another page cannot erase their unsaved input. The highlight is
+// owned by the typed value in that case, so it is not touched either.
 function setQualityUI(q, { keepTypedValue = false } = {}) {
   q = Number(q);
-  qualityPresets.forEach(b => b.classList.toggle("active", Number(b.dataset.q) === q));
   if (keepTypedValue && customQualityEl.value.trim() !== "") return;
+  highlightQuality(q);
   customQualityEl.value = QUALITY_PRESETS.includes(q) ? "" : q;
 }
 
 // Width presets: same pattern.
 function setWidthUI(w, { keepTypedValue = false } = {}) {
   w = Number(w);
-  widthPresets.forEach(b => b.classList.toggle("active", Number(b.dataset.w) === w));
   if (keepTypedValue && customWidthEl.value.trim() !== "") return;
+  highlightWidth(w);
   customWidthEl.value = WIDTH_PRESETS.includes(w) ? "" : w;
 }
 
-// Read the currently selected quality value (preset or custom).
+// Read the currently selected quality. A valid custom value wins. A blank field
+// uses the highlighted preset, or the saved value when no preset is highlighted.
+// Falling back to the saved value (not DEFAULTS) keeps a cleared custom field
+// from silently changing the stored quality on save.
 function readQuality() {
   const custom = storedNumber(customQualityEl.value);
   if (Number.isSafeInteger(custom) && custom >= 1 && custom <= 100) return custom;
   const active = qualityPresets.find(b => b.classList.contains("active"));
-  return active ? Number(active.dataset.q) : DEFAULTS.quality;
+  return active ? Number(active.dataset.q) : savedQuality;
 }
 
-// Read the currently selected width value (preset or custom).
+// Read the currently selected width (same rules as readQuality).
 function readWidth() {
   const custom = storedNumber(customWidthEl.value);
   if (Number.isSafeInteger(custom) && custom >= 0) return custom;
   const active = widthPresets.find(b => b.classList.contains("active"));
-  return active ? Number(active.dataset.w) : DEFAULTS.maxWidth;
+  return active ? Number(active.dataset.w) : savedWidth;
 }
 
 // ── Load ──────────────────────────────────────────────────────────────────────
@@ -209,15 +231,17 @@ qualityPresets.forEach(btn => {
   btn.addEventListener("click", () => setQualityUI(Number(btn.dataset.q)));
 });
 
-// Custom quality input — deselects all presets when user types a value.
+// Custom quality input. The highlight follows the typed value: a value equal to
+// a preset highlights that preset, any other valid value highlights none. While
+// the field is blank the saved value applies, so its preset (if any) is shown.
+// The field itself is never rewritten here: refilling it on clear made the user
+// unable to type a new number (backspacing to empty re-inserted the old value).
 customQualityEl.addEventListener("input", () => {
-  const v = storedNumber(customQualityEl.value);
-  if (Number.isSafeInteger(v) && v >= 1 && v <= 100) {
-    qualityPresets.forEach(b => b.classList.remove("active"));
-  } else if (customQualityEl.value === "") {
-    // Restore the saved value's highlight when field is cleared
-    setQualityUI(savedQuality);
-  }
+  const text = customQualityEl.value.trim();
+  const v = storedNumber(text);
+  if (Number.isSafeInteger(v) && v >= 1 && v <= 100) highlightQuality(v);
+  else if (text === "") highlightQuality(savedQuality);
+  else highlightQuality(NaN); // invalid input: save() rejects it, nothing is highlighted
 });
 
 // ── Max-width preset buttons ──────────────────────────────────────────────────
@@ -226,13 +250,13 @@ widthPresets.forEach(btn => {
   btn.addEventListener("click", () => setWidthUI(Number(btn.dataset.w)));
 });
 
+// Custom width input: same rules as the quality input above.
 customWidthEl.addEventListener("input", () => {
-  const v = storedNumber(customWidthEl.value);
-  if (Number.isSafeInteger(v) && v >= 0) {
-    widthPresets.forEach(b => b.classList.remove("active"));
-  } else if (customWidthEl.value === "") {
-    setWidthUI(savedWidth);
-  }
+  const text = customWidthEl.value.trim();
+  const v = storedNumber(text);
+  if (Number.isSafeInteger(v) && v >= 0) highlightWidth(v);
+  else if (text === "") highlightWidth(savedWidth);
+  else highlightWidth(NaN);
 });
 
 // ── Auto-save: enable + grayscale ────────────────────────────────────────────

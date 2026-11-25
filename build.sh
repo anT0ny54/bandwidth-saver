@@ -22,6 +22,19 @@ done
 
 OUTDIR="$(mkdir -p "$OUTDIR" && cd "$OUTDIR" && pwd)"
 
+for tool in node python3 zip unzip; do
+  command -v "$tool" >/dev/null 2>&1 || { echo "ERROR: required tool not found: $tool" >&2; exit 1; }
+done
+# GNU coreutils ships sha256sum; macOS ships shasum. Use whichever exists.
+if command -v sha256sum >/dev/null 2>&1; then
+  SHA256_CMD=(sha256sum)
+elif command -v shasum >/dev/null 2>&1; then
+  SHA256_CMD=(shasum -a 256)
+else
+  echo "ERROR: required tool not found: sha256sum or shasum" >&2
+  exit 1
+fi
+
 # The manifest is the single source of truth for the extension version. Read
 # and validate it in one interpreter run. Do not hard-code a release version
 # here: every well-formed manifest version must build.
@@ -189,6 +202,15 @@ def fn_block(src, name):
 
 content_src = open(sys.argv[1], encoding="utf-8").read()
 prehook_src = open(sys.argv[2], encoding="utf-8").read()
+defaults_src = open(sys.argv[3], encoding="utf-8").read()
+service_worker_src = open(sys.argv[4], encoding="utf-8").read()
+# Every execution context that carries a copy of shared code, read once.
+all_sources = [
+    ("content.js", content_src),
+    ("prehook.js", prehook_src),
+    ("defaults.js", defaults_src),
+    ("service-worker.js", service_worker_src),
+]
 
 for name, grab in (("WSRV_PROXY", const_block), ("TINY_DIM_RE", const_block),
                    ("sameOpts", const_block), ("parseSrcset", fn_block),
@@ -205,12 +227,7 @@ for name, grab in (("WSRV_PROXY", const_block), ("TINY_DIM_RE", const_block),
 
 # Domain normalization and srcset separator helpers are shared by all four
 # files that parse exclusion lists or srcset values; compare every copy.
-helper_sources = [
-    ("content.js", content_src),
-    ("prehook.js", prehook_src),
-    ("defaults.js", open(sys.argv[3], encoding="utf-8").read()),
-    ("service-worker.js", open(sys.argv[4], encoding="utf-8").read()),
-]
+helper_sources = all_sources
 for name, grab in (("normalizeDomainToken", fn_block),):
     copies = [(label, grab(src, name)) for label, src in helper_sources]
     missing = [label for label, body in copies if body is None]
@@ -225,12 +242,7 @@ for name in ("isSrcsetSpace", "isSrcsetSeparator"):
 
 # DEFAULTS is copied into each execution context because the classic service
 # worker and MAIN world cannot import the shared ES module. Compare all copies.
-default_sources = [
-    ("content.js", content_src),
-    ("prehook.js", prehook_src),
-    ("defaults.js", open(sys.argv[3], encoding="utf-8").read()),
-    ("service-worker.js", open(sys.argv[4], encoding="utf-8").read()),
-]
+default_sources = all_sources
 normalized_defaults = []
 for label, src in default_sources:
     block = const_block(src, "DEFAULTS")
@@ -299,7 +311,14 @@ for ref in sorted(refs):
         raise SystemExit(f'Manifest references missing file: {ref}')
 PY
 
-find "$STAGING" -exec touch -h -d "@$SOURCE_DATE_EPOCH" {} +
+python3 - "$STAGING" "$SOURCE_DATE_EPOCH" <<'PYTIME'
+import os, sys
+root, epoch = sys.argv[1], int(sys.argv[2])
+os.utime(root, (epoch, epoch))
+for dirpath, dirnames, filenames in os.walk(root):
+    for name in dirnames + filenames:
+        os.utime(os.path.join(dirpath, name), (epoch, epoch), follow_symlinks=False)
+PYTIME
 rm -f "$ZIPFILE"
 (
   cd "$STAGING"
@@ -314,4 +333,4 @@ grep -Fxq 'popup.html'    <<< "$ZIP_ENTRIES" || { echo "ERROR: popup.html missin
 grep -Fxq 'options.html'  <<< "$ZIP_ENTRIES" || { echo "ERROR: options.html missing from archive" >&2; exit 1; }
 
 echo "Built: $ZIPFILE"
-echo "SHA256: $(sha256sum "$ZIPFILE" | awk '{print $1}')"
+echo "SHA256: $("${SHA256_CMD[@]}" "$ZIPFILE" | awk '{print $1}')"

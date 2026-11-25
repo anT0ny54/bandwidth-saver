@@ -136,6 +136,9 @@
   // without guessing at normal content images.
   const TINY_DIM_RE = /(?:[?&](?:w|width|h|height)=)(?:[0-9]|[12][0-9]|3[0-2])(?:[&#]|$)/i;
   const isTiny = u => TINY_DIM_RE.test(u);
+  // Parity with prehook.js (KEEP IN SYNC): SVG and favicon/icon assets are never proxied.
+  const SVG_URL_RE = /\.svg(?:[?#]|$)/i;
+  const ICON_URL_RE = /favicon|\.ico(?:[?#]|$)/i;
 
   // Reduces one exclusion entry to the bare hostname that page hosts are matched
   // against. Optional scheme and path, a leading "*." or dots, and trailing dots
@@ -178,8 +181,7 @@
     // Already proxied (hostname check covers scheme/case/port variations).
     if (u.hostname === proxyHost) return true; // URL.hostname is already lowercase
     const href = u.href;
-    if (/favicon/i.test(href)) return true;
-    if (/\.(?:ico|svg)(?:[?#]|$)/i.test(href)) return true;
+    if (SVG_URL_RE.test(href) || ICON_URL_RE.test(href)) return true;
     if (isTiny(href)) return true;   // TINY_DIM_RE is already case-insensitive
 
     // Excluded image host, including subdomains.

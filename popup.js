@@ -31,7 +31,12 @@ const coversHost = (host, domain) => host === domain || host.endsWith(`.${domain
 
 function setActivePreset(q) {
   // Custom qualities should not masquerade as the closest built-in preset.
-  presetBtns.forEach(b => b.classList.toggle("active", Number(b.dataset.q) === Number(q)));
+  // aria-pressed mirrors the visual highlight for assistive technology.
+  presetBtns.forEach(b => {
+    const on = Number(b.dataset.q) === Number(q);
+    b.classList.toggle("active", on);
+    b.setAttribute("aria-pressed", String(on));
+  });
 }
 
 function showNudge() {

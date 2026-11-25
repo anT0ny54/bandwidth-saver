@@ -6,6 +6,19 @@ All notable changes to this project will be documented in this file.
 
 Maintenance updates to the current release. The manifest version is unchanged.
 
+### Modifications in this revision
+
+- `options.js`: fixed a bug where clearing a custom quality or max-width field refilled it with the saved value. Backspacing to an empty field and typing a new number produced concatenated input (for example `5570` for quality, or `14401200` px for width, which was saved as the max width) instead of the intended value.
+- `options.js`: typing a custom value that equals a preset now highlights that preset, so the highlight always matches the value that will be saved. A blank custom field uses the highlighted preset, or the saved value when none is highlighted, rather than silently falling back to the default.
+- `options.js`, `popup.js`: preset buttons set `aria-pressed` to match their highlight, so the selected preset is exposed to assistive technology.
+- `content.js`: the SVG, icon, and favicon skip rules now use the same named patterns as `prehook.js`, instead of regex literals rebuilt for every candidate image. The matched set is unchanged.
+- `build.sh`: removed the GNU-only `touch -d @EPOCH` and `sha256sum` requirements. Timestamps are set with Python's `os.utime`, and the checksum falls back to `shasum -a 256`. The preflight now reports a missing tool before the build starts. The rebuilt archive is byte-identical to the previous build for the same inputs.
+- `build.sh`: the parity check reads each shared source file once instead of re-reading it for each check. The checks themselves are unchanged.
+- `options.html`: the exclusion hint now lists the `*.` prefix, which is already stripped by the code.
+- `README.md`: documented the custom-field and preset-highlight behaviour, `aria-pressed`, and the build requirements.
+
+### Release notes (v0.2.3)
+
 - `defaults.js`: the settings-page reload fallback now handles Chromium versions before 121, where `tabs.Tab.lastAccessed` is unavailable. It selects the nearest eligible HTTP(S) tab by tab-strip position instead of treating every candidate as equally recent. On newer Chromium versions, the most recently accessed tab still takes priority.
 - `defaults.js`: the settings-page fallback uses access timestamps only when every eligible tab provides one; partial timestamp data now falls back consistently to tab-strip proximity. Equal-distance ties prefer the preceding tab, the more likely source page when settings opens beside it.
 - Exclusion lists: every copy of the domain parser (`defaults.js`, `content.js`, `prehook.js`, `service-worker.js`) now uses one shared `normalizeDomainToken()`. Internationalized names are converted to punycode, so `bücher.de` matches the `xn--bcher-kva.de` hostname the browser reports. Previously such entries were silently ignored. A leading `*.` is also stripped, so `*.example.com` covers the same sites as `example.com`.

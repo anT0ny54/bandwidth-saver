@@ -51,6 +51,8 @@ Excluded domains:   empty
 
 Stored settings are normalized before use: missing, blank, non-numeric, non-finite, or values whose type is neither a number nor a string fall back to `60`; finite quality values are truncated and clamped to `1..100`. Missing, blank, negative (including negative fractions), non-finite, unsupported-type, or unsafe max-width values fall back to `768`; non-negative fractional max-width values are truncated to integers, and `0` intentionally disables the width cap. The settings page applies the same type and numeric normalization when displaying stored values, so a corrupt legacy value cannot make the UI disagree with the value used for proxy URLs. Custom quality and width fields use the same strict numeric interpretation and require safe whole numbers; values such as `55abc` or `1e2` are rejected rather than partially parsed.
 
+On the settings page the highlighted preset always matches the value that will be saved. Typing a valid number equal to a preset highlights that preset; typing any other valid number highlights none. A blank custom field does not change the saved value: the highlighted preset applies, or the saved value when no preset is highlighted. Clearing a custom field and typing a new number therefore works as expected, and the highlighted buttons expose their state through `aria-pressed`.
+
 The proxy URL is fixed to:
 
 ```text
@@ -273,8 +275,8 @@ The settings page provides:
   the settings tab)
 - grayscale
 - `Save-Data: on` header toggle
-- quality presets or custom 1–100
-- maximum-width presets or custom values ≥ 0
+- quality presets or custom 1–100 (the highlighted preset matches the value that will be saved)
+- maximum-width presets or custom values ≥ 0 (same highlighting rules as quality)
 - excluded domains
 - statistics and reset, with live updates while the page is open (resetting statistics does not discard unsaved form edits)
 - keyboard shortcuts: Enter saves from the custom quality and width fields; Ctrl/⌘+Enter saves from the excluded-sites list, where Enter inserts a newline. A quality or width change made elsewhere does not erase a custom value you are typing.
@@ -313,6 +315,8 @@ also runs on Chromium-derived mobile browsers such as Kiwi/Cromite.
 ```bash
 bash build.sh
 ```
+
+Requirements: Node.js, Python 3, `zip`, `unzip`, and either `sha256sum` or `shasum`. The script avoids GNU-only commands: archive timestamps are set with Python's `os.utime` rather than `touch -d`, and the SHA-256 report uses whichever of `sha256sum` or `shasum` is installed. CI runs it on Linux.
 
 The script:
 

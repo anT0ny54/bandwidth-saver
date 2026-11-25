@@ -13,7 +13,7 @@ permissions:
   contents: read
 
 concurrency:
-  group: build-and-release
+  group: ${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: false
 
 jobs:
@@ -25,7 +25,9 @@ jobs:
 
     steps:
       - name: Checkout
-        uses: actions/checkout@v5
+        uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
 
       - name: Build extension
         id: build
@@ -48,7 +50,7 @@ jobs:
           printf 'version=%s\n' "$version" >> "$GITHUB_OUTPUT"
 
       - name: Upload Actions artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7.0.2
         with:
           name: bandwidth-saver-${{ steps.build.outputs.version }}
           path: dist/bandwidth-saver-${{ steps.build.outputs.version }}.zip
@@ -67,7 +69,7 @@ jobs:
       # Reuse the zip and version from the successful build; no second
       # checkout, manifest read, or build is necessary.
       - name: Download build artifact
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8.0.2
         with:
           name: bandwidth-saver-${{ needs.build.outputs.version }}
           path: dist

@@ -30,6 +30,10 @@
 //    C) Inline CSS background-image — rewritten via el.style.backgroundImage.
 //       Best-effort: stylesheet-defined backgrounds may already be loading.
 //
+//    D) <link rel="preload" as="image"> href and imagesrcset — rewritten (or
+//       restored when the link stops being an image preload) before the
+//       browser commits to fetching the unoptimized original.
+//
 //  The previous approach of using DNR regexSubstitution for image redirects
 //  was removed because DNR cannot call encodeURIComponent. Any image URL
 //  with query params (e.g. tvguide.com/img.jpg?auto=webp&width=1092) would
@@ -48,6 +52,29 @@
     enabled: true, saveData: true, quality: 60, grayscale: true,
     maxWidth: 768, excludeDomains: "", fallbackToOrigin: true
   };
+  const BOOLEAN_SETTING_KEYS = new Set([
+    "enabled", "saveData", "grayscale", "fallbackToOrigin"
+  ]);
+  const NUMERIC_SETTING_KEYS = new Set(["quality", "maxWidth"]);
+  function isValidSettingValue(key, value) {
+    if (BOOLEAN_SETTING_KEYS.has(key)) return typeof value === "boolean";
+    if (NUMERIC_SETTING_KEYS.has(key)) {
+      if (typeof value === "number") return Number.isFinite(value);
+      return typeof value === "string" && value.trim() !== "" &&
+        Number.isFinite(Number(value));
+    }
+    return typeof value === "string";
+  }
+
+  function isSettingsMirror(value) {
+    if (!value || typeof value !== "object" || Array.isArray(value)) return false;
+    const keys = Object.keys(DEFAULTS).filter(key =>
+      Object.prototype.hasOwnProperty.call(value, key)
+    );
+    // Older mirrors may omit newer settings, but an empty object or an object
+    // containing only unrelated keys is not a usable settings snapshot.
+    return keys.length > 0 && keys.every(key => isValidSettingValue(key, value[key]));
+  }
   // ──────────────────────────────────────────────────────────────────────────
 
   // Lazy-load attributes used by common image libraries
@@ -91,6 +118,14 @@
   const RESTORED_SRCSET_ATTR = "data-bw-restored-srcset";
   const FAILED_PROXY_SRC_ATTR = "data-bw-failed-proxy-src";
   const FAILED_PROXY_SRCSET_ATTR = "data-bw-failed-proxy-srcset";
+  // Every marker that describes one restored source. Cleared together when a
+  // restored element is reused for a different source (parity with
+  // RESTORED_STATE_ATTRS in prehook.js).
+  const RESTORED_STATE_ATTRS = [
+    RESTORED_ATTR, RESTORED_SRC_ATTR, RESTORED_SRCSET_ATTR,
+    FAILED_PROXY_SRC_ATTR, FAILED_PROXY_SRCSET_ATTR,
+    ORIGINAL_SRC_ATTR, ORIGINAL_SRCSET_ATTR, ORIGINAL_DATA_SRCSET_ATTR
+  ];
   const ORIGINAL_PRELOAD_HREF_ATTR = "data-bw-original-preload-href";
   const APPLIED_PRELOAD_HREF_ATTR = "data-bw-applied-preload-href";
   const ORIGINAL_PRELOAD_IMAGESRCSET_ATTR = "data-bw-original-preload-imagesrcset";
@@ -136,7 +171,8 @@
   // without guessing at normal content images.
   const TINY_DIM_RE = /(?:[?&](?:w|width|h|height)=)(?:[0-9]|[12][0-9]|3[0-2])(?:[&#]|$)/i;
   const isTiny = u => TINY_DIM_RE.test(u);
-  // Parity with prehook.js (KEEP IN SYNC): SVG and favicon/icon assets are never proxied.
+  // Parity with prehook.js (KEEP IN SYNC): SVG files, favicon URLs and .ico
+  // files are never proxied.
   const SVG_URL_RE = /\.svg(?:[?#]|$)/i;
   const ICON_URL_RE = /favicon|\.ico(?:[?#]|$)/i;
 
@@ -477,13 +513,21 @@
       currentDataSrcset, originalDataSrcset
     );
     const lazyOriginals = originalLazyAttributes.get(el);
+    // A lazy loader can copy an already-proxied data-src/data-original URL
+    // directly into img.src. In that case prehook sees an existing wsrv.nl URL
+    // and cannot save an ORIGINAL_SRC_ATTR, but the lazy-attribute map still
+    // knows the exact source encoded by that proxy URL. Use it to restore src.
+    const lazySrcOriginal = lazyOriginals && Array.from(lazyOriginals).find(
+      ([, original]) => proxyUrlMatchesOriginal(currentSrc, original)
+    )?.[1];
     const hasLazyFallback = !!lazyOriginals &&
       Array.from(lazyOriginals).some(([name, original]) =>
         proxyUrlMatchesOriginal(el.getAttribute(name), original));
-    if (!failedProxySrc && !failedProxySrcset && !failedProxyDataSrcset && !hasLazyFallback) {
+    if (!failedProxySrc && !failedProxySrcset && !failedProxyDataSrcset &&
+        !lazySrcOriginal && !hasLazyFallback) {
       return false;
     }
-    const src = failedProxySrc ? originalSrc : null;
+    const src = failedProxySrc ? originalSrc : lazySrcOriginal || null;
     // A lazy-loader may have copied the proxied data-srcset into srcset. In
     // that case its saved original is the correct srcset fallback, but only
     // when srcset itself still contains a proxy URL.
@@ -502,7 +546,10 @@
     if (srcset) el.setAttribute(RESTORED_SRCSET_ATTR, srcset);
     else el.removeAttribute(RESTORED_SRCSET_ATTR);
 
-    if (failedProxySrc) {
+    // Also remember the failed proxy URL when the exact source came from a
+    // lazy-attribute fallback. A lazy loader may retry that same value after
+    // the error; treating it as a new source would immediately proxy it again.
+    if (failedProxySrc || lazySrcOriginal) {
       const failedSrcUrl = resolveImage(currentSrc);
       if (failedSrcUrl) el.setAttribute(FAILED_PROXY_SRC_ATTR, failedSrcUrl.href);
       else el.removeAttribute(FAILED_PROXY_SRC_ATTR);
@@ -559,6 +606,27 @@
   // content.js re-trigger itself on every macrotask forever.
   function setIfChanged(el, name, current, next) {
     if (next !== current) el.setAttribute(name, next);
+  }
+
+  // A restored element writes back exactly the saved original it stores in its
+  // RESTORED_* marker, so any src/srcset value that differs from that marker is
+  // a new source written by the page (for example via Attr.value, which skips
+  // the MAIN-world hooks).
+  function restoredSourceReassigned(el, name) {
+    const isSrc = name === "src";
+    const value = el.getAttribute(name);
+    // Ignore an immediate lazy-loader retry of the proxy URL that just failed,
+    // exactly as prehook.js does; re-proxying it would fail the same way.
+    const failed = el.getAttribute(isSrc ? FAILED_PROXY_SRC_ATTR : FAILED_PROXY_SRCSET_ATTR);
+    if (failed !== null && value === failed) return false;
+    return value !== el.getAttribute(isSrc ? RESTORED_SRC_ATTR : RESTORED_SRCSET_ATTR);
+  }
+
+  // Drops all restore state so a reused element is processed normally again.
+  function releaseRestoredState(el) {
+    for (const attr of RESTORED_STATE_ATTRS) el.removeAttribute(attr);
+    doneImg.delete(el);
+    doneLazy.delete(el);
   }
 
   // ── A) <img src> and <source srcset> rewriting ────────────────────────────
@@ -1075,8 +1143,12 @@
         if ((m.attributeName === "src" || m.attributeName === "srcset") &&
             (t.tagName === "IMG" ||
              (t.tagName === "SOURCE" && t.parentElement?.tagName === "PICTURE"))) {
-          // A restored element's original URL must not be re-proxied.
-          if (t.getAttribute(RESTORED_ATTR) === "1") continue;
+          // Our own restore write (the saved original) is not re-proxied. A
+          // different source written later on a restored element starts over.
+          if (t.getAttribute(RESTORED_ATTR) === "1") {
+            if (!restoredSourceReassigned(t, m.attributeName)) continue;
+            releaseRestoredState(t);
+          }
           const isSrcset = m.attributeName === "srcset";
           const value = t.getAttribute(m.attributeName);
           // Ignore mutations produced by our own proxy writes. Reprocessing a
@@ -1267,6 +1339,26 @@
   // when a sync/local change arrives before that read completes.
   let settingsReadGeneration = 0;
 
+  // Key of the snapshot this script last wrote or observed in the bhOpts mirror.
+  // An identical snapshot skips the storage write, which would otherwise echo a
+  // storage.onChanged event into every other open tab.
+  let lastMirroredKey = null;
+  const mirrorKey = snapshot => JSON.stringify(snapshot, Object.keys(snapshot).sort());
+  function writeMirror() {
+    if (!opts) return;
+    const key = mirrorKey(opts);
+    if (key === lastMirroredKey) return;
+    lastMirroredKey = key;
+    try {
+      chrome.storage.local.set({ bhOpts: opts }, () => {
+        // A failed write must not be remembered as the mirror's current value.
+        if (chrome.runtime.lastError) lastMirroredKey = null;
+      });
+    } catch {
+      lastMirroredKey = null;
+    }
+  }
+
   function applyStoredSettings(next) {
     // If a real storage snapshot supersedes the defaults failsafe, revisit
     // parser-created resources processed with fallback settings. On an ordinary
@@ -1285,10 +1377,10 @@
       chrome.storage.sync.get(DEFAULTS, synced => {
         if (destroyed || generation !== settingsReadGeneration) return;
         const error = chrome.runtime.lastError?.message || "";
-        if (error || !synced || typeof synced !== "object") return;
+        if (error || !synced || typeof synced !== "object" || Array.isArray(synced)) return;
         applyStoredSettings(synced);
         // Write the fallback mirror so later pages can take the fast path.
-        try { chrome.storage.local.set({ bhOpts: opts }); } catch {}
+        writeMirror();
       });
     } catch {}
   }
@@ -1313,9 +1405,13 @@
     chrome.storage.local.get({ bhOpts: null }, d => {
       if (destroyed || initialSettingsRead !== settingsReadGeneration) return;
       const error = chrome.runtime.lastError?.message || "";
-      if (!error && d?.bhOpts) {
-        applyStoredSettings(d.bhOpts);
+      const mirror = d?.bhOpts;
+      if (!error && isSettingsMirror(mirror)) {
+        applyStoredSettings(mirror);
       } else {
+        // A malformed local mirror must not count as a successful settings
+        // snapshot: fall back to storage.sync so valid user preferences are
+        // not replaced by defaults just because bhOpts was corrupted.
         readSyncSettings();
       }
     });
@@ -1338,7 +1434,16 @@
       // Invalidate in-flight reads even when this is an echo of our own
       // fallback mirror write; an older sync snapshot must never win later.
       settingsReadGeneration++;
-      const next = { ...DEFAULTS, ...(changes.bhOpts.newValue || {}) };
+      const mirror = changes.bhOpts.newValue;
+      if (!isSettingsMirror(mirror)) {
+        // A deleted or malformed mirror is not a complete settings snapshot.
+        // Re-read sync rather than publishing defaults or spreading invalid data.
+        readSyncSettings();
+        return;
+      }
+      const next = { ...DEFAULTS, ...mirror };
+      // The mirror now holds this value, whichever script wrote it.
+      lastMirroredKey = mirrorKey(next);
       if (!settingsLoadedFromStorage) {
         applyStoredSettings(next);
         return;
@@ -1372,7 +1477,7 @@
       // Keep the fast mirror current on forks where the service worker may be
       // asleep; the local change echo is ignored by the sameOpts check above.
       // Write the normalized snapshot, never the raw sync values.
-      try { chrome.storage.local.set({ bhOpts: opts }); } catch {}
+      writeMirror();
     }
   });
 

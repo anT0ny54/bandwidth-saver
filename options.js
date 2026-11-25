@@ -1,4 +1,7 @@
-import { DEFAULTS, parseDomains, reloadWebTab } from "./defaults.js";
+import {
+  DEFAULTS, markPresetButtons, normalizeQuality, normalizeWidth, parseDomains,
+  parseTypedInteger, reloadWebTab
+} from "./defaults.js";
 
 const $ = id => document.getElementById(id);
 
@@ -22,6 +25,12 @@ const EMPTY_STATS = { filesProcessed: 0, bytesProcessed: 0, bytesSaved: 0 };
 const qualityPresets = Array.from(document.querySelectorAll("#qualityPresets .preset"));
 const widthPresets   = Array.from(document.querySelectorAll("#widthPresets .preset"));
 
+// Do not let an early click/save race the asynchronous initial storage read and
+// overwrite saved custom values or the exclusion list with the UI defaults.
+const startupControls = Array.from(document.querySelectorAll("button, input, textarea"));
+const startupDisabledStates = new Map(startupControls.map(control => [control, control.disabled]));
+startupControls.forEach(control => { control.disabled = true; });
+
 // Single source of truth for preset values: derive them from the buttons'
 // data-q / data-w attributes so the markup can never drift from the JS.
 const QUALITY_PRESETS = qualityPresets.map(b => Number(b.dataset.q));
@@ -33,6 +42,10 @@ let savedWidth   = DEFAULTS.maxWidth;
 let initialLoadPending = true;
 const initialSyncOverrides = Object.create(null);
 let initialStatsChanged = false;
+// True while the exclusion list holds edits that have not been saved. A change
+// arriving from the popup must not overwrite them, mirroring the custom
+// quality and width fields.
+let excludeDirty = false;
 
 versionEl.textContent = `v${chrome.runtime.getManifest().version}`;
 
@@ -65,38 +78,14 @@ function fmtBytes(value) {
   return sign + abs + " B";
 }
 
-function storedNumber(value) {
-  // Match content.js and prehook.js: booleans, null, and other unexpected
-  // storage types are corrupt values, not numeric settings.
-  if (typeof value !== "number" && typeof value !== "string") return NaN;
-  if (typeof value === "string" && value.trim() === "") return NaN;
-  const n = Number(value);
-  return Number.isFinite(n) ? n : NaN;
-}
-
-function normalizeQuality(value) {
-  const n = storedNumber(value);
-  return Number.isFinite(n)
-    ? Math.max(1, Math.min(100, Math.trunc(n)))
-    : DEFAULTS.quality;
-}
-
-function normalizeWidth(value) {
-  const n = storedNumber(value);
-  // Check the untruncated value first: Math.trunc(-0.5) is -0, which
-  // compares >= 0 and would otherwise make a negative width look valid.
-  return Number.isFinite(n) && n >= 0 && Number.isSafeInteger(Math.trunc(n))
-    ? Math.trunc(n)
-    : DEFAULTS.maxWidth;
-}
-
 function applySettings(d) {
   enabledEl.checked    = !!d.enabled;
   grayscaleEl.checked = !!d.grayscale;
   saveDataEl.checked   = !!d.saveData;
   excludeEl.value      = d.excludeDomains || "";
-  savedQuality = normalizeQuality(d.quality ?? DEFAULTS.quality);
-  savedWidth   = normalizeWidth(d.maxWidth ?? DEFAULTS.maxWidth);
+  excludeDirty         = false;
+  savedQuality = normalizeQuality(d.quality);
+  savedWidth   = normalizeWidth(d.maxWidth);
   setQualityUI(savedQuality);
   setWidthUI(savedWidth);
 }
@@ -113,19 +102,11 @@ function renderStats(stats = {}) {
 // Highlights the preset whose value matches q (none when q matches no preset).
 // The highlight always reflects the value readQuality()/readWidth() will use.
 function highlightQuality(q) {
-  qualityPresets.forEach(b => {
-    const on = Number(b.dataset.q) === Number(q);
-    b.classList.toggle("active", on);
-    b.setAttribute("aria-pressed", String(on));
-  });
+  markPresetButtons(qualityPresets, "q", q);
 }
 
 function highlightWidth(w) {
-  widthPresets.forEach(b => {
-    const on = Number(b.dataset.w) === Number(w);
-    b.classList.toggle("active", on);
-    b.setAttribute("aria-pressed", String(on));
-  });
+  markPresetButtons(widthPresets, "w", w);
 }
 
 // Quality: presets highlight their value, or none for custom. keepTypedValue
@@ -152,7 +133,7 @@ function setWidthUI(w, { keepTypedValue = false } = {}) {
 // Falling back to the saved value (not DEFAULTS) keeps a cleared custom field
 // from silently changing the stored quality on save.
 function readQuality() {
-  const custom = storedNumber(customQualityEl.value);
+  const custom = parseTypedInteger(customQualityEl.value);
   if (Number.isSafeInteger(custom) && custom >= 1 && custom <= 100) return custom;
   const active = qualityPresets.find(b => b.classList.contains("active"));
   return active ? Number(active.dataset.q) : savedQuality;
@@ -160,7 +141,7 @@ function readQuality() {
 
 // Read the currently selected width (same rules as readQuality).
 function readWidth() {
-  const custom = storedNumber(customWidthEl.value);
+  const custom = parseTypedInteger(customWidthEl.value);
   if (Number.isSafeInteger(custom) && custom >= 0) return custom;
   const active = widthPresets.find(b => b.classList.contains("active"));
   return active ? Number(active.dataset.w) : savedWidth;
@@ -189,7 +170,12 @@ async function load() {
   if (!initialStatsChanged) renderStats(s?.stats || EMPTY_STATS);
   initialLoadPending = false;
 }
-load();
+function restoreStartupControls() {
+  startupControls.forEach(control => {
+    control.disabled = startupDisabledStates.get(control);
+  });
+}
+load().then(restoreStartupControls, restoreStartupControls);
 
 // Keep the page synchronized with changes made in the popup, reset flows, or
 // service-worker statistics flushes while this tab remains open.
@@ -208,15 +194,15 @@ chrome.storage.onChanged.addListener((changes, area) => {
     if ("saveData" in changes) {
       saveDataEl.checked = !!(changes.saveData.newValue ?? DEFAULTS.saveData);
     }
-    if ("excludeDomains" in changes) {
+    if ("excludeDomains" in changes && !excludeDirty) {
       excludeEl.value = String(changes.excludeDomains.newValue ?? DEFAULTS.excludeDomains);
     }
     if ("quality" in changes) {
-      savedQuality = normalizeQuality(changes.quality.newValue ?? DEFAULTS.quality);
+      savedQuality = normalizeQuality(changes.quality.newValue);
       setQualityUI(savedQuality, { keepTypedValue: true });
     }
     if ("maxWidth" in changes) {
-      savedWidth = normalizeWidth(changes.maxWidth.newValue ?? DEFAULTS.maxWidth);
+      savedWidth = normalizeWidth(changes.maxWidth.newValue);
       setWidthUI(savedWidth, { keepTypedValue: true });
     }
   } else if (area === "local" && changes.stats) {
@@ -238,7 +224,7 @@ qualityPresets.forEach(btn => {
 // unable to type a new number (backspacing to empty re-inserted the old value).
 customQualityEl.addEventListener("input", () => {
   const text = customQualityEl.value.trim();
-  const v = storedNumber(text);
+  const v = parseTypedInteger(text);
   if (Number.isSafeInteger(v) && v >= 1 && v <= 100) highlightQuality(v);
   else if (text === "") highlightQuality(savedQuality);
   else highlightQuality(NaN); // invalid input: save() rejects it, nothing is highlighted
@@ -253,11 +239,14 @@ widthPresets.forEach(btn => {
 // Custom width input: same rules as the quality input above.
 customWidthEl.addEventListener("input", () => {
   const text = customWidthEl.value.trim();
-  const v = storedNumber(text);
+  const v = parseTypedInteger(text);
   if (Number.isSafeInteger(v) && v >= 0) highlightWidth(v);
   else if (text === "") highlightWidth(savedWidth);
   else highlightWidth(NaN);
 });
+
+// Any edit to the exclusion list is unsaved until save() runs.
+excludeEl.addEventListener("input", () => { excludeDirty = true; });
 
 // ── Auto-save: enable + grayscale ────────────────────────────────────────────
 // These two feel like instant switches; everything else uses the Save button.
@@ -284,7 +273,8 @@ grayscaleEl.addEventListener("change", async () => {
     showToast("Couldn't update grayscale", "err");
     return;
   }
-  showToast("Reload the page to apply", "warn");
+  if (enabledEl.checked) showToast("Reload the page to apply", "warn");
+  else showToast("Saved; applies when compression is enabled", "ok");
 });
 
 saveDataEl.addEventListener("change", async () => {
@@ -310,11 +300,13 @@ async function save() {
   // Reject invalid custom values instead of silently falling back to a preset.
   const cq = customQualityEl.value.trim();
   const cw = customWidthEl.value.trim();
-  if (cq !== "" && (!/^\d+$/.test(cq) || +cq < 1 || +cq > 100)) {
+  const typedQuality = parseTypedInteger(cq);
+  const typedWidth = parseTypedInteger(cw);
+  if (cq !== "" && !(typedQuality >= 1 && typedQuality <= 100)) {
     showToast("Quality must be 1–100", "err");
     return;
   }
-  if (cw !== "" && (!/^\d+$/.test(cw) || !Number.isSafeInteger(Number(cw)))) {
+  if (cw !== "" && !Number.isSafeInteger(typedWidth)) {
     showToast("Width must be a safe whole number (0 or greater)", "err");
     return;
   }
@@ -336,14 +328,22 @@ async function save() {
 
   // Reload whenever a URL-shaping setting changed. If the prior state could not
   // be read, reload conservatively rather than risk leaving the page stale.
-  const previousQuality = normalizeQuality(current?.quality ?? DEFAULTS.quality);
-  const previousMaxWidth = normalizeWidth(current?.maxWidth ?? DEFAULTS.maxWidth);
-  if (!current || quality !== previousQuality ||
-      maxWidth !== previousMaxWidth ||
-      normalizeDomainsKey(excludeDomains) !== normalizeDomainsKey(current.excludeDomains)) {
+  const previousQuality = normalizeQuality(current?.quality);
+  const previousMaxWidth = normalizeWidth(current?.maxWidth);
+  const urlSettingsChanged = !current || quality !== previousQuality ||
+    maxWidth !== previousMaxWidth ||
+    normalizeDomainsKey(excludeDomains) !== normalizeDomainsKey(current.excludeDomains);
+  // Quality, width, and image-exclusion changes cannot affect the current page
+  // while compression is disabled. Save them without an unnecessary reload;
+  // if the previous settings could not be read, reload conservatively.
+  const compressionWasEnabled = !current ||
+    !!(current.enabled ?? DEFAULTS.enabled);
+  if (urlSettingsChanged && compressionWasEnabled) {
     await reloadWebTab({ fallbackToRecent: true });
   }
 
+  // The saved exclusion list is now the one in the field.
+  excludeDirty = false;
   // Keep the "restore on clear" values and preset highlights in step with storage.
   savedQuality = quality;
   savedWidth   = maxWidth;
@@ -365,8 +365,8 @@ async function resetAll() {
   }
   const affectsCurrentPage = !current ||
     !!current.enabled !== DEFAULTS.enabled ||
-    normalizeQuality(current.quality ?? DEFAULTS.quality) !== DEFAULTS.quality ||
-    normalizeWidth(current.maxWidth ?? DEFAULTS.maxWidth) !== DEFAULTS.maxWidth ||
+    normalizeQuality(current.quality) !== DEFAULTS.quality ||
+    normalizeWidth(current.maxWidth) !== DEFAULTS.maxWidth ||
     normalizeDomainsKey(current.excludeDomains ?? DEFAULTS.excludeDomains) !== normalizeDomainsKey(DEFAULTS.excludeDomains) ||
     !!current.grayscale !== DEFAULTS.grayscale;
   applySettings(DEFAULTS);

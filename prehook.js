@@ -79,7 +79,7 @@
   const TINY_DIM_RE = /(?:[?&](?:w|width|h|height)=)(?:[0-9]|[12][0-9]|3[0-2])(?:[&#]|$)/i;
   const isTiny = u => TINY_DIM_RE.test(u);
   const SVG_URL_RE = /\.svg(?:[?#]|$)/i;
-  // Parity with content.js (KEEP IN SYNC): favicons/icons.
+  // Parity with content.js (KEEP IN SYNC): favicon URLs and .ico files.
   const ICON_URL_RE = /favicon|\.ico(?:[?#]|$)/i;
 
   function updateProxyConfig(next) {
@@ -540,14 +540,18 @@
   // A preload hint makes the browser download the full-resolution image URL
   // directly — bypassing every <img> patch. We therefore rewrite the preload's
   // href to the proxy URL (or stash and blank it until settings are known).
+  // rel must contain the token "preload" (ASCII case-insensitive). An image MIME
+  // type must not override an explicit non-image `as` value.
+  const imagePreloadKind = (rel, as, type) =>
+    /(?:^|\s)preload(?:\s|$)/i.test(rel) &&
+    (as === "image" || (!as && /^image\//i.test(type)));
   const isImagePreloadLink = el => {
-    if (!(el instanceof HTMLLinkElement) || !/(?:^|\s)preload(?:\s|$)/i.test(el.rel || "")) {
-      return false;
-    }
-    const as = String(el.getAttribute("as") || "").toLowerCase();
-    const type = String(el.getAttribute("type") || "");
-    // An image MIME type must not override an explicit non-image `as` value.
-    return as === "image" || (!as && /^image\//i.test(type));
+    if (!(el instanceof HTMLLinkElement)) return false;
+    return imagePreloadKind(
+      el.rel || "",
+      String(el.getAttribute("as") || "").toLowerCase(),
+      String(el.getAttribute("type") || "")
+    );
   };
 
   function restorePreloadHref(el) {
@@ -689,8 +693,7 @@
     const as = name === "as" ? String(value).toLowerCase() :
       String(el.getAttribute("as") || "").toLowerCase();
     const type = name === "type" ? String(value) : String(el.getAttribute("type") || "");
-    return /(?:^|\s)preload(?:\s|$)/i.test(rel) &&
-      (as === "image" || (!as && /^image\//i.test(type)));
+    return imagePreloadKind(rel, as, type);
   }
 
   // Called from the setAttribute patch, the link.href property patch, the
@@ -1105,6 +1108,54 @@
     });
   }
 
+  // Shared src/srcset handling for <img> and <picture> <source> attribute writes.
+  // Callers have already dispatched non-picture sources to the passthrough path.
+  function setImageAttribute(el, attrName, n, incoming) {
+    try {
+      const restored = restoredAssignment(el, n, incoming);
+      if (restored === "ignore") return;
+      if (restored === "keep") return setAttr.call(el, attrName, incoming);
+      if (n === "src") {
+        const decided = decideUrl(incoming, el);
+        if (decided === null) {
+          el.dataset.bhPendingSrc = incoming;
+          pending.add(el);
+          return setAttr.call(el, attrName, "about:blank");
+        }
+        clearPending(el, "src");
+        if (decided !== incoming) rememberResolvedOriginal(el, incoming);
+        return setAttr.call(el, attrName, decided);
+      }
+      if (!ready || !opts) {
+        el.dataset.bhPendingSrcset = incoming;
+        pending.add(el);
+        return setAttr.call(el, attrName, "");
+      }
+      clearPending(el, "srcset");
+      if (!opts.enabled) return setAttr.call(el, attrName, incoming);
+      return setAttr.call(el, attrName, rewriteSrcset(incoming, el));
+    } catch (error) {
+      // If an eligible rewrite unexpectedly fails, keep the original value
+      // parked while the browser-facing attribute stays parked, so a later
+      // settings update can retry it. Otherwise the original is passed through.
+      if (ready && opts?.enabled) {
+        if (n === "src" && shouldFailClosed(incoming, el)) {
+          el.dataset.bhPendingSrc = incoming;
+          pending.add(el);
+          return setAttr.call(el, attrName, "about:blank");
+        }
+        if (n === "srcset" && hasFailClosedSrcsetCandidate(incoming, el)) {
+          el.dataset.bhPendingSrcset = incoming;
+          pending.add(el);
+          return setAttr.call(el, attrName, "");
+        }
+        clearPending(el, n);
+        return setAttr.call(el, attrName, incoming);
+      }
+      throw error;
+    }
+  }
+
   // ── Patch Element.prototype.setAttribute for attribute-based assignment ────
   Element.prototype.setAttribute = function(name, value) {
     if (destroyed) return setAttr.call(this, name, value);
@@ -1166,109 +1217,17 @@
     // Remaining names: only src/srcset on <img>/<source> are intercepted
     // (loading and link attributes were fully handled above).
     if (n !== "src" && n !== "srcset") return setAttr.call(this, attrName, value);
-    if (this instanceof HTMLImageElement) {
-      const incoming = toDOMString(value);
-      try {
-        const restored = restoredAssignment(this, n, incoming);
-        if (restored === "ignore") return;
-        if (restored === "keep") return setAttr.call(this, attrName, incoming);
-        if (n === "src") {
-          const decided = decideUrl(incoming, this);
-          if (decided === null) {
-            this.dataset.bhPendingSrc = incoming;
-            pending.add(this);
-            return setAttr.call(this, attrName, "about:blank");
-          }
-          clearPending(this, "src");
-          if (decided !== incoming) rememberResolvedOriginal(this, incoming);
-          return setAttr.call(this, attrName, decided);
-        }
-        if (!ready || !opts) {
-          this.dataset.bhPendingSrcset = incoming;
-          pending.add(this);
-          return setAttr.call(this, attrName, "");
-        }
-        clearPending(this, "srcset");
-        if (!opts.enabled) return setAttr.call(this, attrName, incoming);
-        return setAttr.call(this, attrName, rewriteSrcset(incoming, this));
-      } catch (error) {
-        // If an eligible image rewrite unexpectedly fails, keep its original
-        // value in pending state while the browser-facing attribute stays
-        // parked. A later settings update can safely retry the rewrite.
-        if (ready && opts?.enabled) {
-          if (n === "src" && shouldFailClosed(incoming, this)) {
-            this.dataset.bhPendingSrc = incoming;
-            pending.add(this);
-            return setAttr.call(this, attrName, "about:blank");
-          }
-          if (n === "srcset" && hasFailClosedSrcsetCandidate(incoming, this)) {
-            this.dataset.bhPendingSrcset = incoming;
-            pending.add(this);
-            return setAttr.call(this, attrName, "");
-          }
-          clearPending(this, n);
-          return setAttr.call(this, attrName, incoming);
-        }
-        throw error;
-      }
-    }
-
-    if (this instanceof HTMLSourceElement) {
+    if (this instanceof HTMLSourceElement &&
+        !(this.parentElement && this.parentElement.tagName === "PICTURE")) {
       // Non-picture <source> elements are media sources. Pass them through
       // before conversion/parking so their values are never intercepted.
-      if (!(this.parentElement && this.parentElement.tagName === "PICTURE")) {
-        const passthrough = toDOMString(value);
-        clearPending(this, n);
-        return setAttr.call(this, attrName, passthrough);
-      }
-
-      const incoming = toDOMString(value);
-      try {
-        const restored = restoredAssignment(this, n, incoming);
-        if (restored === "ignore") return;
-        if (restored === "keep") return setAttr.call(this, attrName, incoming);
-
-        if (n === "src") {
-          const decided = decideUrl(incoming, this);
-          if (decided === null) {
-            this.dataset.bhPendingSrc = incoming;
-            pending.add(this);
-            return setAttr.call(this, attrName, "about:blank");
-          }
-          clearPending(this, "src");
-          if (decided !== incoming) rememberResolvedOriginal(this, incoming);
-          return setAttr.call(this, attrName, decided);
-        }
-
-        if (!ready || !opts) {
-          this.dataset.bhPendingSrcset = incoming;
-          pending.add(this);
-          return setAttr.call(this, attrName, "");
-        }
-        clearPending(this, "srcset");
-        if (!opts.enabled) return setAttr.call(this, attrName, incoming);
-        return setAttr.call(this, attrName, rewriteSrcset(incoming, this));
-      } catch (error) {
-        const protectedPictureSource =
-          this.parentElement?.tagName === "PICTURE" && (n === "src" || n === "srcset");
-        if (ready && opts?.enabled && protectedPictureSource) {
-          if (n === "src" && shouldFailClosed(incoming, this)) {
-            this.dataset.bhPendingSrc = incoming;
-            pending.add(this);
-            return setAttr.call(this, attrName, "about:blank");
-          }
-          if (n === "srcset" && hasFailClosedSrcsetCandidate(incoming, this)) {
-            this.dataset.bhPendingSrcset = incoming;
-            pending.add(this);
-            return setAttr.call(this, attrName, "");
-          }
-          clearPending(this, n);
-          return setAttr.call(this, attrName, incoming);
-        }
-        throw error;
-      }
+      const passthrough = toDOMString(value);
+      clearPending(this, n);
+      return setAttr.call(this, attrName, passthrough);
     }
-
+    if (this instanceof HTMLImageElement || this instanceof HTMLSourceElement) {
+      return setImageAttribute(this, attrName, n, toDOMString(value));
+    }
     return setAttr.call(this, attrName, value);
   };
 

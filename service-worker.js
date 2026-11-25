@@ -584,7 +584,10 @@ function doRefreshRules(finish, generation) {
         const opts = { ...DEFAULTS, ...(rawOpts || {}) };
 
         // Excluded sites are never proxied, so they keep their own CSP. DNR rejects the
-        // whole update on an invalid domain, so only well-formed hostnames are passed.
+        // whole update on an invalid domain, so only well-formed DNS hostnames are
+        // passed. Limitation: a bracketed IPv6 literal such as "[::1]" is dropped here,
+        // so for that host the CSP and Save-Data rules still apply even though the
+        // content layers skip image proxying.
         const excluded = String(opts.excludeDomains || "").split(/[,\s]+/)
           .map(normalizeDomainToken)
           .filter(function(s) { return /^[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)*$/.test(s); });

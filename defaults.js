@@ -30,6 +30,51 @@ function normalizeDomainToken(token) {
   catch { return host; }
 }
 
+// Stored numeric settings. Read leniently (numbers and numeric strings), exactly
+// as prehook.js and content.js read them, so every surface agrees on the value
+// that is actually applied. Returns NaN for booleans, null, blank or non-finite.
+function storedNumber(value) {
+  if (typeof value !== "number" && typeof value !== "string") return NaN;
+  if (typeof value === "string" && value.trim() === "") return NaN;
+  const n = Number(value);
+  return Number.isFinite(n) ? n : NaN;
+}
+
+// Quality as applied by the interception layers: truncated and clamped to 1..100.
+// Corrupt values fall back to the default instead of highlighting nothing.
+export function normalizeQuality(value) {
+  const n = storedNumber(value);
+  return Number.isFinite(n) ? Math.max(1, Math.min(100, Math.trunc(n))) : DEFAULTS.quality;
+}
+
+// Max width as applied by the interception layers: a safe, non-negative whole
+// number. Negative and unsafe values fall back to the default; 0 means no limit.
+export function normalizeWidth(value) {
+  const n = storedNumber(value);
+  // Check the untruncated value first: Math.trunc(-0.5) is -0, which compares
+  // >= 0 and would otherwise make a negative width look valid.
+  return Number.isFinite(n) && n >= 0 && Number.isSafeInteger(Math.trunc(n))
+    ? Math.trunc(n)
+    : DEFAULTS.maxWidth;
+}
+
+// Highlights the preset button whose data attribute (data-q or data-w) equals
+// value. No button is highlighted when value matches none of them.
+export function markPresetButtons(buttons, dataKey, value) {
+  buttons.forEach(b => {
+    const on = Number(b.dataset[dataKey]) === Number(value);
+    b.classList.toggle("active", on);
+    b.setAttribute("aria-pressed", String(on));
+  });
+}
+
+// Typed custom values are stricter than stored values: only a plain run of
+// digits counts, so "6e1", "1.5", "55abc" and " " are all rejected (NaN).
+export function parseTypedInteger(text) {
+  const trimmed = String(text ?? "").trim();
+  return /^\d+$/.test(trimmed) ? Number(trimmed) : NaN;
+}
+
 // Normalizes an exclusion list (space/comma/whitespace separated) into bare
 // lowercase hostnames: optional scheme, path, and leading/trailing dots are
 // stripped. Shared by popup.js and options.js.

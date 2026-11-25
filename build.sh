@@ -213,8 +213,10 @@ all_sources = [
 ]
 
 for name, grab in (("WSRV_PROXY", const_block), ("TINY_DIM_RE", const_block),
+                   ("SVG_URL_RE", const_block), ("ICON_URL_RE", const_block),
                    ("sameOpts", const_block), ("parseSrcset", fn_block),
-                   ("buildProxyUrl", fn_block), ("updateProxyConfig", fn_block)):
+                   ("buildProxyUrl", fn_block), ("updateProxyConfig", fn_block),
+                   ("excludedHost", fn_block)):
     a, b = grab(content_src, name), grab(prehook_src, name)
     if a is None or b is None:
         raise SystemExit(f"ERROR: could not extract '{name}' for parity check")
@@ -227,14 +229,12 @@ for name, grab in (("WSRV_PROXY", const_block), ("TINY_DIM_RE", const_block),
 
 # Domain normalization and srcset separator helpers are shared by all four
 # files that parse exclusion lists or srcset values; compare every copy.
-helper_sources = all_sources
-for name, grab in (("normalizeDomainToken", fn_block),):
-    copies = [(label, grab(src, name)) for label, src in helper_sources]
-    missing = [label for label, body in copies if body is None]
-    if missing:
-        raise SystemExit(f"ERROR: could not extract '{name}' from {', '.join(missing)}")
-    if len({re.sub(r"\s+", " ", body).strip() for _, body in copies}) != 1:
-        raise SystemExit(f"ERROR: shared code '{name}' differs across the four files")
+copies = [(label, fn_block(src, "normalizeDomainToken")) for label, src in all_sources]
+missing = [label for label, body in copies if body is None]
+if missing:
+    raise SystemExit(f"ERROR: could not extract 'normalizeDomainToken' from {', '.join(missing)}")
+if len({re.sub(r"\s+", " ", body).strip() for _, body in copies}) != 1:
+    raise SystemExit("ERROR: shared code 'normalizeDomainToken' differs across the four files")
 for name in ("isSrcsetSpace", "isSrcsetSeparator"):
     bodies = [const_block(src, name) for src in (content_src, prehook_src)]
     if None in bodies or len({re.sub(r"\s+", " ", b).strip() for b in bodies}) != 1:
@@ -242,9 +242,8 @@ for name in ("isSrcsetSpace", "isSrcsetSeparator"):
 
 # DEFAULTS is copied into each execution context because the classic service
 # worker and MAIN world cannot import the shared ES module. Compare all copies.
-default_sources = all_sources
 normalized_defaults = []
-for label, src in default_sources:
+for label, src in all_sources:
     block = const_block(src, "DEFAULTS")
     if block is None:
         raise SystemExit(f"ERROR: could not extract 'DEFAULTS' from {label}")

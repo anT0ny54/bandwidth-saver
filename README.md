@@ -25,14 +25,14 @@
 - **Dynamic DOM support:** mutation observers process inserted and changed elements.
 - **Per-image proxy fallback:** failed proxy image loads restore only `src`, `srcset`, `data-srcset`, and lazy attributes that still contain a proxy URL; a saved `data-srcset` original can also restore `srcset` when a lazy loader copied the proxied candidate there, and is retained separately if `data-srcset` is later reassigned. Newer non-proxy attribute values are preserved. Immediate retries of the same failed proxy URL are ignored, while the element can be reused for a different image. Reassigned lazy-image URLs refresh their saved fallback, so a later proxy failure cannot restore a stale URL from the previous assignment.
 - **Configurable quality, grayscale, maximum width, and excluded domains.**
-- **Consistent exclusion parsing:** excluded domains accept space, comma, or any whitespace separation; optional schemes/paths, a leading `*.` or dots, and trailing dots are normalized identically by `normalizeDomainToken()` in `defaults.js`, `content.js`, `prehook.js`, and `service-worker.js`. Each entry is converted to its ASCII (punycode) hostname, so an internationalized name such as `bücher.de` matches the `xn--bcher-kva.de` hostname that the browser reports. The popup, settings page, isolated content script, MAIN-world prehook, and DNR rules therefore agree. Entries that normalize to nothing, such as a bare `https://`, are dropped. The DNR rule code additionally drops entries that cannot be valid hostnames; such entries could never match a page host, so their effect is the same.
+- **Consistent exclusion parsing:** excluded domains accept space, comma, or any whitespace separation; optional schemes/paths, a leading `*.` or dots, and trailing dots are normalized identically by `normalizeDomainToken()` in `defaults.js`, `content.js`, `prehook.js`, and `service-worker.js`. Each entry is converted to its ASCII (punycode) hostname, so an internationalized name such as `bücher.de` matches the `xn--bcher-kva.de` hostname that the browser reports. The popup, settings page, isolated content script, MAIN-world prehook, and DNR rules therefore agree. Entries that normalize to nothing, such as a bare `https://`, are dropped. The DNR rule code additionally drops entries that are not plain DNS hostnames, because one invalid domain would reject the whole rules update. Trailing dots are removed everywhere, so `example.com.` matches the same entry as `example.com` in the popup, the settings page, and the content layers. **Known limitation:** a bracketed IPv6 literal such as `[::1]` is therefore not in the DNR exclusion lists. Its image proxying is still skipped by the content layers, but its CSP-stripping and `Save-Data` rules still apply.
 - **Double-proxy protection:** wsrv.nl URLs are never wrapped again.
-- **Bounded URL/cache work:** proxy URL caches are capped, srcset work is cached per element, the device-pixel-ratio clamp is computed once per settings change, generic non-image `data-*` lazy attributes are never scanned, nested added DOM roots are skipped because an ancestor's scan already covers them (no quadratic rescans while the parser streams a deep subtree), mutation records that cannot affect any rewrite (e.g. `<a href>`, `<script src>`, `<iframe src>`, `<video src>` churn and media `<source>` elements outside `<picture>`) are filtered out before they reach the bounded queue (a changed `srcset`/`data-srcset` is kept when **any** candidate is still rewriteable, not just the first), elements with nothing left to rewrite stay marked done so full-page rescans skip them, `<source>` elements are reconsidered when moved into a `<picture>`, `srcset`/`data-srcset` attributes are written only when the rewritten value differs (so a mixed list such as `icon.svg 1x, photo.jpg 2x` cannot make the content script re-trigger itself), the original `data-srcset` fallback is kept separately from a real `srcset` fallback, fragment-only CSS URLs are left untouched, the style mutation caused by the script's own inline-background rewrite is not re-parsed, non-image elements and elements without a `style` attribute are skipped before any image/background work, and inline `style` records that contain no `url(...)` are dropped before queueing (rewriting only acts on the current value, and animation churn would otherwise overflow the queue into full-page rescans), and the MAIN-world `setAttribute` hook exits immediately for every attribute it does not intercept. The isolated mutation queue admits each observer batch in a single pass (pending-state cleanup runs inline with queue filtering), and after the bounded queue overflows it keeps cleaning later records while queuing nothing more. Lazy URL extension filtering uses the resolved URL pathname (not query-string text), and `.php` endpoints remain eligible because they can serve images. Original-source fallback metadata is retained or restored only while the current proxy URL still encodes the exact saved original source. An unrelated `wsrv.nl` URL assigned when a page reuses an image element cannot inherit or trigger a stale fallback; cleanup also runs when a lazy element is revisited but none of its current lazy attributes are rewriteable, and stale per-attribute originals are pruned during that same pass, so orphaned fallback markers cannot survive a source swap.
-- **Fast settings mirror:** `storage.sync` is mirrored to `storage.local` as `bhOpts` for faster content-script startup. Partial/older mirrors are merged with the shared defaults before use. The mirror's watchdog also invalidates a late-arriving sync snapshot after a timeout, so a stale read can never overwrite a newer mirror (the same stale-callback protection as the DNR-refresh and statistics guards). The mirror is rewritten only when its contents differ, and the content script mirrors the normalized settings snapshot, never raw sync values. Because the worker wakes on every proxied image response, the DNR ruleset is likewise rewritten only when it differs from the one Chrome already holds.
+- **Bounded URL/cache work:** proxy URL caches are capped, srcset work is cached per element, the device-pixel-ratio clamp is computed once per settings change, generic non-image `data-*` lazy attributes are never scanned, nested added DOM roots are skipped because an ancestor's scan already covers them (no quadratic rescans while the parser streams a deep subtree), mutation records that cannot affect any rewrite (e.g. `<a href>`, `<script src>`, `<iframe src>`, `<video src>` churn and media `<source>` elements outside `<picture>`) are filtered out before they reach the bounded queue (a changed `srcset`/`data-srcset` is kept when **any** candidate is still rewriteable, not just the first), elements with nothing left to rewrite stay marked done between ordinary mutation batches; forced full-page reconciliation scans deliberately re-arm candidates to recover missed changes, `<source>` elements are reconsidered when moved into a `<picture>`, `srcset`/`data-srcset` attributes are written only when the rewritten value differs (so a mixed list such as `icon.svg 1x, photo.jpg 2x` cannot make the content script re-trigger itself), the original `data-srcset` fallback is kept separately from a real `srcset` fallback, fragment-only CSS URLs are left untouched, the style mutation caused by the script's own inline-background rewrite is not re-parsed, non-image elements and elements without a `style` attribute are skipped before any image/background work, and inline `style` records that contain no `url(...)` are dropped before queueing (rewriting only acts on the current value, and animation churn would otherwise overflow the queue into full-page rescans), and the MAIN-world `setAttribute` hook exits immediately for every attribute it does not intercept. The isolated mutation queue admits each observer batch in a single pass (pending-state cleanup runs inline with queue filtering), and after the bounded queue overflows it keeps cleaning later records while queuing nothing more. Lazy URL extension filtering uses the resolved URL pathname (not query-string text), and `.php` endpoints remain eligible because they can serve images. Original-source fallback metadata is retained or restored only while the current proxy URL still encodes the exact saved original source. An unrelated `wsrv.nl` URL assigned when a page reuses an image element cannot inherit or trigger a stale fallback; cleanup also runs when a lazy element is revisited but none of its current lazy attributes are rewriteable, and stale per-attribute originals are pruned during that same pass, so orphaned fallback markers cannot survive a source swap.
+- **Fast settings mirror:** `storage.sync` is mirrored to `storage.local` as `bhOpts` for faster content-script startup. A mirror is accepted only when it is a non-array object containing at least one recognized setting with a compatible primitive type; empty, unrelated, or malformed mirrors fall back to `storage.sync`. Valid partial mirrors from older versions are still merged with the shared defaults before use. The mirror's watchdog also invalidates a late-arriving sync snapshot after a timeout, so a stale read can never overwrite a newer mirror (the same stale-callback protection as the DNR-refresh and statistics guards). The mirror is rewritten only when its contents differ, and the content script mirrors the normalized settings snapshot, never raw sync values. Because the worker wakes on every proxied image response, the DNR ruleset is likewise rewritten only when it differs from the one Chrome already holds.
 - **Batched statistics:** proxy response sizes are accumulated and flushed about every 750 ms; a failed read or an explicitly failed write keeps the batch for a bounded retry (at most 3 consecutive attempts, after which it is dropped with one warning) instead of overwriting the stored totals. If the watchdog expires before a write is issued, the batch is retained for retry. If `storage.local.set()` has already been issued but its callback times out, the result is ambiguous, so the batch is not replayed: the write may already have committed, and replaying it could double-count. An ambiguous timeout does not clear the consecutive-failure counter; only a confirmed successful write does. A late callback that explicitly reports a write failure can retry the batch unless a statistics reset has superseded it. Malformed/non-finite stored totals (including a primitive or array in place of the stats object) are normalized before the next write; resetting statistics clears the worker's pending batch and invalidates retries from pre-reset flushes. Storage failures release the worker's internal locks without leaving later settings updates stuck; storage callbacks that are silently dropped are covered by watchdog timers on the mirror, flush, reset, and DNR rule-refresh guards.
 - **Live settings updates:** an open settings page follows synced setting changes, resets, and newly flushed statistics. The toolbar icon follows the `enabled` setting, and a removed `enabled` key falls back to the default (on).
 - **CSP handling:** Declarative Net Request removes CSP response headers for eligible page/frame URLs while image compression is enabled, including non-excluded frames and popups opened from excluded sites.
-- **Independent Save-Data hint:** the optional `Save-Data: on` request header remains active when enabled, even if image compression is turned off. It is sent on every HTTP(S) request type, including top-level page navigations, via two DNR rules: rule 3 covers all types except `main_frame`, and rule 4 covers `main_frame`. DNR rules without `resourceTypes` skip `main_frame`, which is why the second rule exists.
+- **Independent Save-Data hint:** the optional `Save-Data: on` request header remains active when enabled, even if image compression is turned off. It is sent on every HTTP(S) request type, including top-level page navigations, via two DNR rules: rule 3 covers all types except `main_frame`, and rule 4 covers `main_frame`. DNR rules without `resourceTypes` skip `main_frame`, which is why the second rule exists. Excluded domains are the one exception: requests to an excluded domain, and requests initiated from one, are left without the header.
 - **Reproducible build:** `build.sh` validates, stages, timestamps, packages, and verifies the extension deterministically.
 
 ### Default settings
@@ -49,7 +49,7 @@ Fallback to origin: enabled (failed proxy images restore the original URL once)
 Excluded domains:   empty
 ```
 
-Stored settings are normalized before use: missing, blank, non-numeric, non-finite, or values whose type is neither a number nor a string fall back to `60`; finite quality values are truncated and clamped to `1..100`. Missing, blank, negative (including negative fractions), non-finite, unsupported-type, or unsafe max-width values fall back to `768`; non-negative fractional max-width values are truncated to integers, and `0` intentionally disables the width cap. The settings page applies the same type and numeric normalization when displaying stored values, so a corrupt legacy value cannot make the UI disagree with the value used for proxy URLs. Custom quality and width fields use the same strict numeric interpretation and require safe whole numbers; values such as `55abc` or `1e2` are rejected rather than partially parsed.
+Stored settings are normalized before use: missing, blank, non-numeric, non-finite, or values whose type is neither a number nor a string fall back to `60`; finite quality values are truncated and clamped to `1..100`. Missing, blank, negative (including negative fractions), non-finite, unsupported-type, or unsafe max-width values fall back to `768`; non-negative fractional max-width values are truncated to integers, and `0` intentionally disables the width cap. The settings page applies the same type and numeric normalization when displaying stored values, so a corrupt legacy value cannot make the UI disagree with the value used for proxy URLs. Typed custom quality and width values are checked with a stricter rule than stored values: only a plain run of digits is accepted, so values such as `55abc`, `1e2`, `6e1`, or `1.5` are rejected. The highlight follows the same rule as saving, so a value that would be rejected never highlights a preset.
 
 On the settings page the highlighted preset always matches the value that will be saved. Typing a valid number equal to a preset highlights that preset; typing any other valid number highlights none. A blank custom field does not change the saved value: the highlighted preset applies, or the saved value when no preset is highlighted. Clearing a custom field and typing a new number therefore works as expected, and the highlighted buttons expose their state through `aria-pressed`.
 
@@ -116,7 +116,7 @@ __BANDWIDTH_SAVER_SETTINGS__
 
 No JavaScript object, storage object, or `chrome.*` API crosses the world boundary.
 
-The service worker maintains the `bhOpts` local mirror from `storage.sync`. If the mirror is missing or the `storage.local` read fails, `content.js` falls back to `storage.sync`, writes the mirror, and publishes the settings. A short failsafe timer is registered before the first storage read and publishes the shared defaults when neither storage read returns, so a synchronous storage failure or delayed callback cannot strand images parked on `about:blank`. The initial transition from unknown settings to enabled settings schedules a deferred reconciliation. The defaults failsafe uses that same scan (not a second queued scan) because mutation records may already have been processed while settings were unavailable, so parser-created resources are revisited even if both storage callbacks are dropped. If a late storage snapshot supersedes the failsafe after its scan has already rewritten resources, the isolated layer restores only extension-tracked proxy URLs whose saved original still matches, then rebuilds image, lazy-load, srcset, and inline-background URLs with the real settings. Newer page assignments and unrelated wsrv.nl URLs are left untouched. Same-task scan requests are coalesced without dropping a stronger restore-and-rebuild request. Until a complete storage snapshot arrives, sync change events trigger a full sync read rather than merging a partial change payload over defaults. Generation checks prevent stale callbacks from replacing a newer mirror, icon state, settings snapshot, or DNR ruleset after overlapping updates or watchdog timeouts. If a DNR settings read or local-mirror read completes only after its watchdog has expired, its stale result is discarded and a fresh read is started only when no newer operation has already taken over. A stale DNR response also releases its refresh guard before rescheduling, so later rules refreshes are never queued behind an already-finished operation waiting for the watchdog; whether a newer refresh is already running is captured before the guard is released, so rescheduling is skipped
+The service worker maintains the `bhOpts` local mirror from `storage.sync`. If the mirror is missing, malformed, or the `storage.local` read fails, `content.js` falls back to `storage.sync`, writes the mirror, and publishes the settings. A short failsafe timer is registered before the first storage read and publishes the shared defaults when neither storage read returns, so a synchronous storage failure or delayed callback cannot strand images parked on `about:blank`. The initial transition from unknown settings to enabled settings schedules a deferred reconciliation. The defaults failsafe uses that same scan (not a second queued scan) because mutation records may already have been processed while settings were unavailable, so parser-created resources are revisited even if both storage callbacks are dropped. If a late storage snapshot supersedes the failsafe after its scan has already rewritten resources, the isolated layer restores only extension-tracked proxy URLs whose saved original still matches, then rebuilds image, lazy-load, srcset, and inline-background URLs with the real settings. Newer page assignments and unrelated wsrv.nl URLs are left untouched. Same-task scan requests are coalesced without dropping a stronger restore-and-rebuild request. Until a complete storage snapshot arrives, sync change events trigger a full sync read rather than merging a partial change payload over defaults. Generation checks prevent stale callbacks from replacing a newer mirror, icon state, settings snapshot, or DNR ruleset after overlapping updates or watchdog timeouts. If a DNR settings read or local-mirror read completes only after its watchdog has expired, its stale result is discarded and a fresh read is started only when no newer operation has already taken over. A stale DNR response also releases its refresh guard before rescheduling, so later rules refreshes are never queued behind an already-finished operation waiting for the watchdog; whether a newer refresh is already running is captured before the guard is released, so rescheduling is skipped
 entirely in that case instead of queueing a guaranteed no-op rules rebuild behind the newer refresh. Both worlds merge incoming settings with the shared defaults so a partial mirror from an older version does not prevent the MAIN-world hooks from becoming ready.
 
 ### `content.js` — ISOLATED world
@@ -143,7 +143,7 @@ When the MAIN-world layer changes an image to a proxy URL, it retains the origin
 4. lets subsequent content-script scans skip that failed image.
 
 This prevents a failed proxy request from becoming a permanent broken image while avoiding an immediate proxy loop.
-Reusing a restored element for a different source clears every saved fallback marker — including the separately tracked `data-srcset` original — in both execution worlds, so no marker can outlive the restore it belonged to.
+Reusing a restored element for a different source clears every saved fallback marker — including the separately tracked `data-srcset` original — in both execution worlds, so no marker can outlive the restore it belonged to. `prehook.js` does this for writes that pass through its hooks; `content.js` does it for writes that bypass them (for example via `Attr.value`). An immediate retry of the failed proxy URL is ignored in both layers.
 
 If proxy URL construction unexpectedly throws during an otherwise eligible
 `img.src`, `<picture><source>.src`, or image `srcset` assignment, the MAIN-world
@@ -172,9 +172,9 @@ generated with the temporary defaults.
 ### Keeping the shared code identical
 
 Because MAIN-world scripts cannot import modules, the helpers both worlds
-need (`WSRV_PROXY`, `TINY_DIM_RE`, `parseSrcset`, `buildProxyUrl`,
-`updateProxyConfig`, and the settings-comparison `sameOpts()`) are duplicated
-between `content.js` and `prehook.js`. `DEFAULTS` is additionally copied into
+need (`WSRV_PROXY`, `TINY_DIM_RE`, `SVG_URL_RE`, `ICON_URL_RE`, `parseSrcset`,
+`buildProxyUrl`, `updateProxyConfig`, `excludedHost()`, and the settings-comparison
+`sameOpts()`) are duplicated between `content.js` and `prehook.js`. `DEFAULTS` is additionally copied into
 `defaults.js`, `content.js`, `prehook.js`, and `service-worker.js` because the
 classic service worker and MAIN world cannot import the shared ES module.
 `build.sh` text-compares all of those shared pieces and the four `DEFAULTS`
@@ -229,7 +229,7 @@ The URL classifier skips:
 - non-HTTP(S) resources such as `data:` and `blob:`
 - already-proxied `wsrv.nl` URLs
 - excluded domains (after domain normalization) and their subdomains
-- SVG URLs and icon/favicon URLs
+- SVG URLs, favicon URLs (any URL containing `favicon`), and `.ico` files
 - URLs with tiny dimensions (≤ 32) in common width/height query parameters
 
 The extension makes these decisions from URLs; it does not download an image merely to inspect its dimensions.
@@ -259,11 +259,13 @@ The settings page shows:
 The popup provides:
 
 - enable/disable
-- grayscale
-- quality presets
-- current-site exclusion (the active tab is resolved once per popup session; re-including a site removes every exclusion entry that covers it, e.g. both `example.com` and `www.example.com`)
+- grayscale (the reload nudge appears only while compression is enabled)
+- quality presets (the highlight shows the normalized value that is actually applied, so a corrupt stored value cannot leave every preset unhighlighted; selecting the current value does not reload, and quality changes do not reload while compression is disabled)
+- current-site exclusion (the active tab is resolved once per popup session; re-including a site removes every exclusion entry that covers it, e.g. both `example.com` and `www.example.com`; the reload nudge appears only while compression is enabled)
 - page reload
 - settings-page access
+
+The popup and settings-page controls remain disabled until the initial settings read finishes, preventing a fast first action from writing placeholder defaults over saved preferences.
 
 ### Settings page
 
@@ -282,10 +284,10 @@ The settings page provides:
 - maximum-width presets or custom values ≥ 0 (same highlighting rules as quality)
 - excluded domains
 - statistics and reset, with live updates while the page is open (resetting statistics does not discard unsaved form edits)
-- keyboard shortcuts: Enter saves from the custom quality and width fields; Ctrl/⌘+Enter saves from the excluded-sites list, where Enter inserts a newline. A quality or width change made elsewhere does not erase a custom value you are typing.
+- keyboard shortcuts: Enter saves from the custom quality and width fields; Ctrl/⌘+Enter saves from the excluded-sites list, where Enter inserts a newline. A quality, width, or exclusion-list change made elsewhere does not erase a custom value or unsaved exclusion-list edit you are typing.
 - reset-to-defaults
 
-Quality, width, enable/disable, reset-to-defaults, and excluded-domain changes reload the active HTTP(S) page when needed. Grayscale changes show a reload prompt because already-loaded proxy images cannot be recoloured in place. Existing resources are not retroactively guaranteed to change without a reload. Save-Data changes apply to subsequent HTTP(S) requests without requiring a page reload, and the header setting remains independent of whether image compression is enabled.
+Quality, width, and excluded-domain saves reload the active HTTP(S) page only when compression is enabled and the normalized URL-shaping settings actually changed; while compression is disabled, those saves do not trigger an unnecessary reload. Enable/disable and reset-to-defaults reload the active HTTP(S) page when needed. Grayscale changes show a reload prompt while compression is enabled because already-loaded proxy images cannot be recoloured in place; while compression is disabled, the preference is saved for when compression is next enabled. Existing resources are not retroactively guaranteed to change without a reload. Save-Data changes apply to subsequent HTTP(S) requests without requiring a page reload, and the header setting remains independent of whether image compression is enabled.
 
 ## 🔐 Permissions
 
@@ -325,7 +327,7 @@ The script:
 
 1. reads and validates the three-part release version in `manifest.json`, including Chrome’s inclusive 0–65,535 limit for each numeric component and the no-leading-zero rule;
 2. validates JavaScript syntax according to the manifest's script/module split (service worker and content scripts in CommonJS parsing mode to reject module-only syntax; popup/options/defaults as ES modules);
-3. verifies the duplicated proxy URL, tiny-dimension pattern, `srcset` parser, proxy URL builder, settings normalizer, and settings-comparison helper (`sameOpts`) in `content.js` and `prehook.js`, plus checks that all four `DEFAULTS` copies match;
+3. verifies that every helper duplicated between `content.js` and `prehook.js` is identical: the proxy URL, the tiny-dimension, SVG and favicon/`.ico` skip patterns, the `srcset` parser and separators, the proxy URL builder, the settings normalizer, `excludedHost()`, and the settings-comparison helper (`sameOpts`). It also checks that `normalizeDomainToken()` is identical in all four files and that all four `DEFAULTS` copies match;
 4. stages only files required by the manifest/package;
 5. verifies manifest references;
 6. applies a fixed `SOURCE_DATE_EPOCH`;
@@ -333,20 +335,40 @@ The script:
 8. tests the resulting archive; and
 9. prints the SHA-256 hash.
 
+For an optional unused-declaration audit, run the following command when
+TypeScript is installed. It checks the JavaScript source for unused locals and
+parameters without making TypeScript a build dependency:
+
+```bash
+tsc --allowJs --checkJs false --noEmit --noUnusedLocals --noUnusedParameters \
+  --target ES2022 --module ESNext --moduleResolution node --skipLibCheck \
+  --lib ES2022,DOM \
+  defaults.js popup.js options.js content.js prehook.js service-worker.js
+```
+
 Custom output directory:
 
 ```bash
 bash build.sh --out /path/to/dir
 ```
 
-GitHub Actions runs the same build on pull requests targeting `main`, pushes to `main`, and manual dispatch. Pull requests run validation only; pushes to `main` upload the artifact and publish/replace the manifest-version release asset. After a successful build, the build job derives its version output from the generated, validated archive filename; the release job reuses that version and artifact without checking out the repository or rereading the manifest. Manual dispatches on other branches build and upload an artifact but do not publish a release.
+GitHub Actions runs the same build on pull requests targeting `main`, pushes to `main`, and manual
+dispatch. Pull requests build and upload an artifact but never publish; pushes to `main` upload the
+artifact and publish/replace the manifest-version release asset. After a successful build, the build
+job derives its version output from the generated, validated archive filename; the release job reuses
+that version and artifact without checking out the repository or rereading the manifest. Manual
+dispatches on other branches build and upload an artifact but do not publish a release. Both
+workflows use concurrency groups scoped by workflow and Git ref, so independent branches do not
+replace one another's pending runs. The build workflow disables persisted checkout credentials
+because its build job only reads source files and uploads an artifact; the keep-alive workflow
+retains checkout credentials for its authenticated commit push.
 
 ## 📁 Project structure
 
 ```text
 bandwidth-saver/
 ├── manifest.json
-├── defaults.js            # shared DEFAULTS, parseDomains(), reloadWebTab() for popup/options
+├── defaults.js            # shared DEFAULTS, normalizeQuality/normalizeWidth, parseDomains(), markPresetButtons(), reloadWebTab() for popup/options
 ├── prehook.js             # MAIN-world synchronous interception
 ├── content.js             # ISOLATED-world storage + DOM processing
 ├── service-worker.js      # settings mirror, icon, stats, DNR CSP + Save-Data rules

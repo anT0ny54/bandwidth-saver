@@ -1,4 +1,4 @@
-import { DEFAULTS, parseDomains, reloadWebTab } from "./defaults.js";
+import { DEFAULTS, markPresetButtons, normalizeQuality, parseDomains, reloadWebTab } from "./defaults.js";
 
 const $ = id => document.getElementById(id);
 
@@ -16,6 +16,12 @@ const excludeBtn  = $("excludeBtn");
 const settingsBtn = $("settingsBtn");
 const presetBtns  = Array.from(document.querySelectorAll("#qualityPresets .preset"));
 
+// Prevent actions from using DEFAULTS before the first storage read completes.
+// The exclusion action must never overwrite a stored list with an empty one.
+const startupControls = Array.from(document.querySelectorAll("button, input"));
+const startupDisabledStates = new Map(startupControls.map(control => [control, control.disabled]));
+startupControls.forEach(control => { control.disabled = true; });
+
 // Full settings state. Storage change events only carry the changed keys, so they
 // must be merged into this — merging into DEFAULTS reset unchanged keys (e.g. a
 // disabled extension appeared enabled after toggling grayscale).
@@ -29,14 +35,9 @@ let currentIsWeb = false;
 
 const coversHost = (host, domain) => host === domain || host.endsWith(`.${domain}`);
 
+// Custom qualities should not masquerade as the closest built-in preset.
 function setActivePreset(q) {
-  // Custom qualities should not masquerade as the closest built-in preset.
-  // aria-pressed mirrors the visual highlight for assistive technology.
-  presetBtns.forEach(b => {
-    const on = Number(b.dataset.q) === Number(q);
-    b.classList.toggle("active", on);
-    b.setAttribute("aria-pressed", String(on));
-  });
+  markPresetButtons(presetBtns, "q", q);
 }
 
 function showNudge() {
@@ -48,7 +49,9 @@ function showNudge() {
 function applyUI(d) {
   enabledEl.checked   = !!d.enabled;
   grayscaleEl.checked = !!d.grayscale;
-  setActivePreset(d.quality ?? DEFAULTS.quality);
+  // Highlight the value the interception layers actually apply (truncated and
+  // clamped), not the raw stored value, so a corrupt entry cannot hide the preset.
+  setActivePreset(normalizeQuality(d.quality));
   updateEnabledUI(!!d.enabled);
 }
 
@@ -80,9 +83,16 @@ async function load() {
   for (const k of Object.keys(initialSyncOverrides)) delete initialSyncOverrides[k];
   initialLoadPending = false;
   applyUI(state);
-  detectSite().then(() => renderSiteUI(state));
+  await detectSite();
+  renderSiteUI(state);
 }
-load();
+function restoreStartupControls() {
+  startupControls.forEach(control => {
+    control.disabled = startupDisabledStates.get(control) ||
+      (control === excludeBtn && !currentIsWeb);
+  });
+}
+load().then(restoreStartupControls, restoreStartupControls);
 
 // ── Enable toggle ─────────────────────────────────────────────────────────────
 
@@ -91,10 +101,11 @@ enabledEl.addEventListener("change", async () => {
   try {
     await chrome.storage.sync.set({ enabled });
   } catch {
-    enabledEl.checked = !enabled;
-    updateEnabledUI(!enabled);
+    enabledEl.checked = !!state.enabled;
+    updateEnabledUI(!!state.enabled);
     return;
   }
+  state.enabled = enabled;
   updateEnabledUI(enabled);
   await reloadWebTab();
   window.close();
@@ -109,10 +120,11 @@ grayscaleEl.addEventListener("change", async () => {
   try {
     await chrome.storage.sync.set({ grayscale });
   } catch {
-    grayscaleEl.checked = !grayscale;
+    grayscaleEl.checked = !!state.grayscale;
     return;
   }
-  showNudge();
+  state.grayscale = grayscale;
+  if (state.enabled) showNudge();
 });
 
 // ── Quality presets ───────────────────────────────────────────────────────────
@@ -120,6 +132,7 @@ grayscaleEl.addEventListener("change", async () => {
 presetBtns.forEach(btn => {
   btn.addEventListener("click", async () => {
     const quality = Number(btn.dataset.q);
+    const previousQuality = normalizeQuality(state.quality);
     setActivePreset(quality);
     try {
       await chrome.storage.sync.set({ quality });
@@ -127,11 +140,11 @@ presetBtns.forEach(btn => {
       // Revert to the last quality that actually reached storage. Keep state
       // current on success too, so this revert reflects the latest applied
       // preset even when the storage.onChanged echo has not arrived yet.
-      setActivePreset(state.quality ?? DEFAULTS.quality);
+      setActivePreset(normalizeQuality(state.quality));
       return;
     }
     state.quality = quality;
-    await reloadWebTab();
+    if (state.enabled && quality !== previousQuality) await reloadWebTab();
     window.close();
   });
 });
@@ -171,7 +184,9 @@ async function detectSite() {
   }
 
   currentIsWeb = true;
-  currentHost  = parsed.hostname.toLowerCase();
+  // A fully qualified host ("example.com.") must match the same entry as
+  // "example.com": content.js and the stored list both drop trailing dots.
+  currentHost  = parsed.hostname.toLowerCase().replace(/\.+$/, "");
   siteNameEl.textContent = currentHost;
   excludeBtn.disabled = false;
 }
@@ -211,7 +226,7 @@ excludeBtn.addEventListener("click", async () => {
   }
   state.excludeDomains = excludeDomains;
   renderSiteUI(state); // refresh the pill/button immediately
-  showNudge(); // page must reload for the change to take effect
+  if (state.enabled) showNudge(); // active proxy URLs need a reload to reflect the change
 });
 
 // ── Open settings page ────────────────────────────────────────────────────────

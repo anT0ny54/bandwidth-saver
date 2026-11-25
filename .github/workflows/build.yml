@@ -20,24 +20,38 @@ jobs:
   build:
     name: Build extension
     runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.build.outputs.version }}
 
     steps:
       - name: Checkout
         uses: actions/checkout@v5
 
-      - name: Read manifest version
-        id: version
-        shell: bash
-        run: echo "version=$(python3 -c 'import json; print(json.load(open("manifest.json"))["version"])')" >> "$GITHUB_OUTPUT"
-
       - name: Build extension
-        run: bash ./build.sh --out ./dist
+        id: build
+        shell: bash
+        run: |
+          set -euo pipefail
+          bash ./build.sh --out ./dist
+          version="$(python3 - <<'PY'
+          from pathlib import Path
+          import re
+          archives = list(Path("dist").glob("bandwidth-saver-*.zip"))
+          if len(archives) != 1:
+              raise SystemExit(f"Expected exactly one built extension archive, found {len(archives)}")
+          match = re.fullmatch(r"bandwidth-saver-(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.zip", archives[0].name)
+          if not match or any(int(part) > 65535 for part in match.groups()):
+              raise SystemExit(f"Unexpected built archive name: {archives[0].name!r}")
+          print(".".join(match.groups()))
+          PY
+          )"
+          printf 'version=%s\n' "$version" >> "$GITHUB_OUTPUT"
 
       - name: Upload Actions artifact
         uses: actions/upload-artifact@v4
         with:
-          name: bandwidth-saver-${{ steps.version.outputs.version }}
-          path: dist/bandwidth-saver-${{ steps.version.outputs.version }}.zip
+          name: bandwidth-saver-${{ steps.build.outputs.version }}
+          path: dist/bandwidth-saver-${{ steps.build.outputs.version }}.zip
           if-no-files-found: error
           retention-days: 30
 
@@ -50,28 +64,21 @@ jobs:
       contents: write
 
     steps:
-      - name: Checkout
-        uses: actions/checkout@v5
-
-      - name: Read manifest version
-        id: version
-        shell: bash
-        run: echo "version=$(python3 -c 'import json; print(json.load(open("manifest.json"))["version"])')" >> "$GITHUB_OUTPUT"
-
-      # Reuse the zip the build job already produced (the build is
-      # reproducible) instead of building a second time.
+      # Reuse the zip and version from the successful build; no second
+      # checkout, manifest read, or build is necessary.
       - name: Download build artifact
         uses: actions/download-artifact@v4
         with:
-          name: bandwidth-saver-${{ steps.version.outputs.version }}
+          name: bandwidth-saver-${{ needs.build.outputs.version }}
           path: dist
 
       - name: Publish manifest version release
         env:
           GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ needs.build.outputs.version }}
         run: |
           set -euo pipefail
-          VERSION="${{ steps.version.outputs.version }}"
+          [[ "$VERSION" =~ ^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]]
           ZIP="dist/bandwidth-saver-${VERSION}.zip"
 
           if gh release view "v${VERSION}" >/dev/null 2>&1; then

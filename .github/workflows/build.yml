@@ -66,12 +66,11 @@ jobs:
       contents: write
 
     steps:
-    - name: Checkout
-  uses: actions/checkout@v7.0.1
-  with:
-    persist-credentials: false
-      # Reuse the zip and version from the successful build; no second
-      # checkout, manifest read, or build is necessary.
+      - name: Checkout
+        uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+
       - name: Download build artifact
         uses: actions/download-artifact@v8.0.2
         with:

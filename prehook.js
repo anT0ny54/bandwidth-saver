@@ -12,9 +12,38 @@
     enabled: true, saveData: true, quality: 60, grayscale: true,
     maxWidth: 768, excludeDomains: "", fallbackToOrigin: true
   };
+  const BOOLEAN_SETTING_KEYS = new Set([
+    "enabled", "saveData", "grayscale", "fallbackToOrigin"
+  ]);
+  const NUMERIC_SETTING_KEYS = new Set(["quality", "maxWidth"]);
+
+  function isValidSettingValue(key, value) {
+    if (BOOLEAN_SETTING_KEYS.has(key)) return typeof value === "boolean";
+    if (NUMERIC_SETTING_KEYS.has(key)) {
+      if (typeof value === "number") return Number.isFinite(value);
+      return typeof value === "string" && value.trim() !== "" &&
+        Number.isFinite(Number(value));
+    }
+    return typeof value === "string";
+  }
+
+  function pickSettings(value) {
+    if (!value || typeof value !== "object" || Array.isArray(value)) return {};
+    const picked = {};
+    for (const key of Object.keys(DEFAULTS)) {
+      if (Object.prototype.hasOwnProperty.call(value, key) &&
+          isValidSettingValue(key, value[key])) {
+        picked[key] = value[key];
+      }
+    }
+    return picked;
+  }
   // Derived from WSRV_PROXY so the proxy host lives in exactly one string per
   // file (parity with content.js).
   const proxyHost = new URL(WSRV_PROXY).hostname;
+  // URL.hostname keeps a trailing DNS root dot. Treat that form as the same
+  // proxy host so wsrv.nl. cannot be wrapped or matched as an external source.
+  const isProxyHost = host => host === proxyHost || host === proxyHost + ".";
 
   let opts = null;
   let ready = false;
@@ -86,7 +115,7 @@
     // Local mirrors written by older versions may not contain every setting.
     // Merge defaults before publishing to the MAIN world so one missing field
     // cannot leave its early-interception hooks parked on about:blank.
-    opts = { ...DEFAULTS, ...(next && typeof next === "object" ? next : {}) };
+    opts = { ...DEFAULTS, ...pickSettings(next) };
     // ?? catches null/undefined; Number.isFinite catches NaN. Crucially, 0
     // stays 0 so Math.max(1, …) clamps it to 1 — the old `|| 60` turned 0
     // into 60 and silently bypassed the clamp.
@@ -108,10 +137,8 @@
     // Store the normalized values back on the merged snapshot. That keeps
     // settings comparisons exact and prevents legacy string values from
     // repeatedly invalidating caches or looking like a settings change.
-    opts.enabled = !!opts.enabled;
-    opts.saveData = !!opts.saveData;
-    opts.grayscale = !!opts.grayscale;
-    opts.fallbackToOrigin = !!opts.fallbackToOrigin;
+    // pickSettings() already enforces boolean types; do not truthiness-coerce
+    // malformed strings/numbers into a valid-looking setting here.
     opts.excludeDomains = String(opts.excludeDomains ?? DEFAULTS.excludeDomains);
     opts.quality = quality;
     opts.maxWidth = maxWidth;
@@ -150,7 +177,7 @@
   // content.js marks failed-proxy restores with data-bw-restored; those
   // originals must pass through both worlds untouched, never re-proxied.
   const isRestored = el =>
-    !!el && el.nodeType === 1 && el.getAttribute?.("data-bw-restored") === "1";
+    !!el && el.nodeType === 1 && el.getAttribute("data-bw-restored") === "1";
 
   function sameResolvedUrl(a, b) {
     const ua = safeURL(a);
@@ -368,7 +395,7 @@
     try {
       const parsed = JSON.parse(event.detail);
       if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return;
-      const next = { ...DEFAULTS, ...parsed };
+      const next = { ...DEFAULTS, ...pickSettings(parsed) };
       // Identical settings snapshots are common during mirror refreshes and
       // storage storms. Re-applying them would clear both URL caches and
       // rebuild derived state without changing behavior.
@@ -461,7 +488,7 @@
 
   // Shared skip decision for a resolved absolute http(s) URL (srcset + src).
   function skipAbsolute(urlObj) {
-    if (urlObj.hostname === proxyHost || SVG_URL_RE.test(urlObj.href) ||
+    if (isProxyHost(urlObj.hostname) || SVG_URL_RE.test(urlObj.href) ||
         ICON_URL_RE.test(urlObj.href) || isTiny(urlObj.href)) return true;
     return excludedHost(urlObj.hostname);
   }
@@ -521,7 +548,7 @@
     // Never proxy a URL that is already produced by wsrv.nl. This is important
     // because content.js also rewrites parser-created images; without this guard
     // the prehook wraps the wsrv URL a second time.
-    if (urlObj.hostname === proxyHost) return original;
+    if (isProxyHost(urlObj.hostname)) return original;
     if (!ready || !opts) return null; // queue until settings are known
     if (!opts.enabled) return original;
     if (pageExcluded) return original;

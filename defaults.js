@@ -16,6 +16,36 @@ export const DEFAULTS = {
   fallbackToOrigin: true,   // always restore original URL if the proxied image errors
 };
 
+const BOOLEAN_SETTING_KEYS = new Set([
+  "enabled", "saveData", "grayscale", "fallbackToOrigin"
+]);
+const NUMERIC_SETTING_KEYS = new Set(["quality", "maxWidth"]);
+
+function isValidSettingValue(key, value) {
+  if (BOOLEAN_SETTING_KEYS.has(key)) return typeof value === "boolean";
+  if (NUMERIC_SETTING_KEYS.has(key)) {
+    if (typeof value === "number") return Number.isFinite(value);
+    return typeof value === "string" && value.trim() !== "" &&
+      Number.isFinite(Number(value));
+  }
+  return typeof value === "string";
+}
+
+// Keep only recognized settings with compatible primitive values. Storage can
+// contain keys left by older/newer builds or unrelated integrations; allowing
+// those keys into the UI state or local mirror makes snapshots grow unchecked.
+export function pickSettings(value) {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return {};
+  const picked = {};
+  for (const key of Object.keys(DEFAULTS)) {
+    if (Object.prototype.hasOwnProperty.call(value, key) &&
+        isValidSettingValue(key, value[key])) {
+      picked[key] = value[key];
+    }
+  }
+  return picked;
+}
+
 // Reduces one exclusion entry to the bare hostname that page hosts are matched
 // against. Optional scheme and path, a leading "*." or dots, and trailing dots
 // are dropped. Internationalized names are converted to their ASCII (punycode)

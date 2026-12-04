@@ -214,7 +214,8 @@ all_sources = [
 
 for name, grab in (("WSRV_PROXY", const_block), ("TINY_DIM_RE", const_block),
                    ("SVG_URL_RE", const_block), ("ICON_URL_RE", const_block),
-                   ("sameOpts", const_block), ("parseSrcset", fn_block),
+                   ("isProxyHost", const_block), ("sameOpts", const_block),
+                   ("parseSrcset", fn_block),
                    ("buildProxyUrl", fn_block), ("updateProxyConfig", fn_block),
                    ("excludedHost", fn_block)):
     a, b = grab(content_src, name), grab(prehook_src, name)

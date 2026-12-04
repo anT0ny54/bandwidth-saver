@@ -66,6 +66,20 @@
     return typeof value === "string";
   }
 
+  // Storage snapshots may include obsolete or unrelated keys. Keep only the
+  // recognized, type-compatible settings before merging or mirroring them.
+  function pickSettings(value) {
+    if (!value || typeof value !== "object" || Array.isArray(value)) return {};
+    const picked = {};
+    for (const key of Object.keys(DEFAULTS)) {
+      if (Object.prototype.hasOwnProperty.call(value, key) &&
+          isValidSettingValue(key, value[key])) {
+        picked[key] = value[key];
+      }
+    }
+    return picked;
+  }
+
   function isSettingsMirror(value) {
     if (!value || typeof value !== "object" || Array.isArray(value)) return false;
     const keys = Object.keys(DEFAULTS).filter(key =>
@@ -145,6 +159,9 @@
   // Single source of truth: derive from WSRV_PROXY so a proxy change only
   // ever needs one edit.
   const proxyHost = new URL(WSRV_PROXY).hostname;
+  // URL.hostname keeps a trailing DNS root dot. Treat that form as the same
+  // proxy host so wsrv.nl. cannot be wrapped or matched as an external source.
+  const isProxyHost = host => host === proxyHost || host === proxyHost + ".";
   // location.hostname is always ASCII-lowercase per the WHATWG URL spec.
   const pageHost = location.hostname;
   let pageExcluded = false;   // cached excludedHost(pageHost), rebuilt on settings change
@@ -215,7 +232,7 @@
     if (pageExcluded) return true;
 
     // Already proxied (hostname check covers scheme/case/port variations).
-    if (u.hostname === proxyHost) return true; // URL.hostname is already lowercase
+    if (isProxyHost(u.hostname)) return true; // URL.hostname is already lowercase
     const href = u.href;
     if (SVG_URL_RE.test(href) || ICON_URL_RE.test(href)) return true;
     if (isTiny(href)) return true;   // TINY_DIM_RE is already case-insensitive
@@ -232,7 +249,7 @@
     // Local mirrors written by older versions may not contain every setting.
     // Merge defaults before publishing to the MAIN world so one missing field
     // cannot leave its early-interception hooks parked on about:blank.
-    opts = { ...DEFAULTS, ...(next && typeof next === "object" ? next : {}) };
+    opts = { ...DEFAULTS, ...pickSettings(next) };
     // ?? catches null/undefined; Number.isFinite catches NaN. Crucially, 0
     // stays 0 so Math.max(1, …) clamps it to 1 — the old `|| 60` turned 0
     // into 60 and silently bypassed the clamp.
@@ -254,10 +271,8 @@
     // Store the normalized values back on the merged snapshot. That keeps
     // settings comparisons exact and prevents legacy string values from
     // repeatedly invalidating caches or looking like a settings change.
-    opts.enabled = !!opts.enabled;
-    opts.saveData = !!opts.saveData;
-    opts.grayscale = !!opts.grayscale;
-    opts.fallbackToOrigin = !!opts.fallbackToOrigin;
+    // pickSettings() already enforces boolean types; do not truthiness-coerce
+    // malformed strings/numbers into a valid-looking setting here.
     opts.excludeDomains = String(opts.excludeDomains ?? DEFAULTS.excludeDomains);
     opts.quality = quality;
     opts.maxWidth = maxWidth;
@@ -375,7 +390,7 @@
   function containsProxyUrl(value, isSrcset = false) {
     if (!value) return false;
     const candidates = isSrcset ? parseSrcset(value).map(item => item.url) : [value];
-    return candidates.some(candidate => resolveImage(candidate)?.hostname === proxyHost);
+    return candidates.some(candidate => isProxyHost(resolveImage(candidate)?.hostname));
   }
 
   // True when a current srcset is the proxied form of a saved original. This
@@ -384,7 +399,7 @@
   function proxyUrlMatchesOriginal(proxyValue, originalValue) {
     const proxy = proxyValue ? resolveImage(proxyValue) : null;
     const original = originalValue ? resolveImage(originalValue) : null;
-    if (!proxy || proxy.hostname !== proxyHost || !original) return false;
+    if (!proxy || !isProxyHost(proxy.hostname) || !original) return false;
     const sourceValue = proxy.searchParams.get("url");
     const source = sourceValue ? resolveImage(sourceValue) : null;
     return !!source && source.href === original.href;
@@ -400,7 +415,7 @@
       const current = resolveImage(candidate.url);
       const original = resolveImage(originals[index].url);
       if (!current || !original) return false;
-      if (current.hostname === proxyHost) {
+      if (isProxyHost(current.hostname)) {
         const sourceUrl = current.searchParams.get("url");
         const source = sourceUrl ? resolveImage(sourceUrl) : null;
         return !!source && source.href === original.href;
@@ -1261,11 +1276,12 @@
         // <link>; src/srcset and lazy data-* only on <img>/<source>.
         if (name === "style") {
           // Inline style churn (animations) is the largest mutation source on
-          // modern pages. rewriteBg() only ever acts on a url(...) present in
-          // the CURRENT value, so every other style record is dropped here
-          // instead of overflowing the bounded queue into a full-document
-          // reconcile.
-          if (!STYLE_URL_HINT_RE.test(target.getAttribute("style") || "")) continue;
+          // modern pages. When compression is disabled or the current page is
+          // excluded, no background URL can be rewritten; skip these records
+          // entirely. A later disabled→enabled transition schedules a full
+          // reconciliation, so dropping them cannot strand eligible styles.
+          if (!opts?.enabled || pageExcluded ||
+              !STYLE_URL_HINT_RE.test(target.getAttribute("style") || "")) continue;
         } else {
           const tag = target.tagName;
           const linkAttr = name === "href" || name === "rel" ||
@@ -1338,6 +1354,18 @@
   // onChanged event. The generation also invalidates the initial local read
   // when a sync/local change arrives before that read completes.
   let settingsReadGeneration = 0;
+  const LOCAL_SETTINGS_READ_TIMEOUT_MS = 1200;
+  let localSettingsReadSettled = false;
+  let localSettingsReadWatchdog = null;
+
+  function settleInitialLocalRead() {
+    if (localSettingsReadSettled) return false;
+    localSettingsReadSettled = true;
+    if (localSettingsReadWatchdog !== null) {
+      clearTimeout(localSettingsReadWatchdog);
+    }
+    return true;
+  }
 
   // Key of the snapshot this script last wrote or observed in the bhOpts mirror.
   // An identical snapshot skips the storage write, which would otherwise echo a
@@ -1372,6 +1400,9 @@
   }
 
   function readSyncSettings() {
+    // Any full sync read supersedes the initial local read. Invalidate its
+    // callback and release its watchdog so it cannot overwrite newer settings.
+    settleInitialLocalRead();
     const generation = ++settingsReadGeneration;
     try {
       chrome.storage.sync.get(DEFAULTS, synced => {
@@ -1401,13 +1432,31 @@
   }, 800);
 
   const initialSettingsRead = ++settingsReadGeneration;
+  // Some Chromium forks silently drop storage callbacks. Do not wait forever
+  // on a missing local mirror: retry from sync while the defaults failsafe
+  // keeps MAIN-world resources from remaining parked indefinitely.
+  localSettingsReadWatchdog = setTimeout(() => {
+    if (destroyed || initialSettingsRead !== settingsReadGeneration ||
+        !settleInitialLocalRead()) return;
+    console.warn("[Bandwidth Saver] Local settings read timed out; falling back to sync storage.");
+    readSyncSettings();
+  }, LOCAL_SETTINGS_READ_TIMEOUT_MS);
   try {
     chrome.storage.local.get({ bhOpts: null }, d => {
+      if (!settleInitialLocalRead()) return;
       if (destroyed || initialSettingsRead !== settingsReadGeneration) return;
       const error = chrome.runtime.lastError?.message || "";
       const mirror = d?.bhOpts;
       if (!error && isSettingsMirror(mirror)) {
         applyStoredSettings(mirror);
+        if (Object.keys(mirror).some(key =>
+          !Object.prototype.hasOwnProperty.call(DEFAULTS, key)
+        )) {
+          // A valid partial mirror can still contain keys from another
+          // version. Replace it with the clean, default-completed snapshot.
+          lastMirroredKey = null;
+          writeMirror();
+        }
       } else {
         // A malformed local mirror must not count as a successful settings
         // snapshot: fall back to storage.sync so valid user preferences are
@@ -1416,6 +1465,7 @@
       }
     });
   } catch {
+    settleInitialLocalRead();
     readSyncSettings();
   }
 
@@ -1441,19 +1491,26 @@
         readSyncSettings();
         return;
       }
-      const next = { ...DEFAULTS, ...mirror };
+      const hasUnknownKeys = Object.keys(mirror).some(key =>
+        !Object.prototype.hasOwnProperty.call(DEFAULTS, key)
+      );
+      const next = { ...DEFAULTS, ...pickSettings(mirror) };
       // The mirror now holds this value, whichever script wrote it.
-      lastMirroredKey = mirrorKey(next);
+      // Force one clean write when an older/corrupt mirror contains extra keys.
+      lastMirroredKey = hasUnknownKeys ? null : mirrorKey(next);
       if (!settingsLoadedFromStorage) {
         applyStoredSettings(next);
+        if (hasUnknownKeys) writeMirror();
         return;
       }
       if (sameOpts(next, opts)) {
-        if (opts) opts.saveData = !!next.saveData;
+        opts.saveData = next.saveData;
+        if (hasUnknownKeys) writeMirror();
         return;
       }
       applyOpts(next);
       publishSettings();
+      if (hasUnknownKeys) writeMirror();
     } else if (area === "sync") {
       // Until a complete local mirror or sync read has arrived, do not merge a
       // partial onChanged payload over DEFAULTS/the failsafe snapshot. Read the
@@ -1465,14 +1522,22 @@
       settingsReadGeneration++;
       const next = { ...opts };
       for (const [key, change] of Object.entries(changes)) {
-        next[key] = change.newValue ?? DEFAULTS[key];
+        if (!Object.prototype.hasOwnProperty.call(DEFAULTS, key)) continue;
+        const value = change.newValue === undefined ? DEFAULTS[key] : change.newValue;
+        const picked = pickSettings({ [key]: value });
+        // Incremental events must use the same type validation as a fresh
+        // snapshot. A malformed recognized value falls back to its default;
+        // it must never be made valid through a truthiness conversion.
+        next[key] = Object.prototype.hasOwnProperty.call(picked, key)
+          ? picked[key]
+          : DEFAULTS[key];
       }
       if (!sameOpts(next, opts)) {
         applyOpts(next);
         publishSettings();
       } else {
         // Save-Data is consumed by DNR only and must not invalidate image caches.
-        opts.saveData = !!next.saveData;
+        opts.saveData = next.saveData;
       }
       // Keep the fast mirror current on forks where the service worker may be
       // asleep; the local change echo is ignored by the sameOpts check above.

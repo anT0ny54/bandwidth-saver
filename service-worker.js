@@ -32,6 +32,35 @@ const DEFAULTS = {
   fallbackToOrigin: true,
 };
 
+const BOOLEAN_SETTING_KEYS = new Set([
+  "enabled", "saveData", "grayscale", "fallbackToOrigin"
+]);
+const NUMERIC_SETTING_KEYS = new Set(["quality", "maxWidth"]);
+
+function isValidSettingValue(key, value) {
+  if (BOOLEAN_SETTING_KEYS.has(key)) return typeof value === "boolean";
+  if (NUMERIC_SETTING_KEYS.has(key)) {
+    if (typeof value === "number") return Number.isFinite(value);
+    return typeof value === "string" && value.trim() !== "" &&
+      Number.isFinite(Number(value));
+  }
+  return typeof value === "string";
+}
+
+// Storage may retain keys from other versions. The local mirror is a settings
+// snapshot, so it must contain only supported keys with compatible values.
+function pickSettings(value) {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return {};
+  const picked = {};
+  for (const key of Object.keys(DEFAULTS)) {
+    if (Object.prototype.hasOwnProperty.call(value, key) &&
+        isValidSettingValue(key, value[key])) {
+      picked[key] = value[key];
+    }
+  }
+  return picked;
+}
+
 // Rule 1 is no longer added, but we still remove it on every refresh so any
 // leftover rule from a previous version of the extension is cleaned up.
 const RULE_ID_REDIRECT = 1;  // legacy — removed, never re-added
@@ -52,6 +81,16 @@ function normalizeDomainToken(token) {
   if (!host) return "";
   try { return new URL("http://" + host).hostname.replace(/\.+$/, ""); }
   catch { return host; }
+}
+
+// DNR domain conditions accept DNS hostnames, not arbitrary URL host strings.
+// Enforce DNS presentation-length limits after URL normalization has converted
+// internationalized names to ASCII/punycode. One invalid entry can reject the
+// complete dynamic-rules update, so discard it before constructing any rules.
+function isValidDnrDomain(host) {
+  return host.length <= 253 &&
+    /^[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)*$/.test(host) &&
+    host.split(".").every(label => label.length <= 63);
 }
 
 // Stable serialization (sorted object keys). Used to decide whether a settings
@@ -165,7 +204,7 @@ function mirrorToLocal() {
       }
       try {
         const error = chrome.runtime.lastError?.message || "";
-        if (error || !opts || typeof opts !== "object") {
+        if (error || !opts || typeof opts !== "object" || Array.isArray(opts)) {
           if (error) console.warn("[Bandwidth Saver] Failed to read settings for mirror:", error);
           // Keep any existing mirror on read failure. Content scripts have
           // their own sync fallback and defaults failsafe for a fresh install.
@@ -175,17 +214,18 @@ function mirrorToLocal() {
         // The service worker wakes often (every proxied image response is a
         // webRequest event). Skip the write, and the storage.onChanged
         // broadcast it causes in every open tab, when nothing changed.
+        const settings = { ...DEFAULTS, ...pickSettings(opts) };
         chrome.storage.local.get({ bhOpts: null }, function(current) {
           if (settled || generation !== mirrorGeneration) {
             retryAfterLateTimeout();
             return;
           }
           const readError = chrome.runtime.lastError?.message || "";
-          if (!readError && current && canonicalJson(current.bhOpts) === canonicalJson(opts)) {
+          if (!readError && current && canonicalJson(current.bhOpts) === canonicalJson(settings)) {
             finish();
             return;
           }
-          chrome.storage.local.set({ bhOpts: opts }, function() {
+          chrome.storage.local.set({ bhOpts: settings }, function() {
             // A write callback can arrive after its watchdog and a newer mirror
             // have completed. Re-read sync so a late old write cannot be final.
             if (settled || generation !== mirrorGeneration) {
@@ -238,8 +278,15 @@ chrome.storage.onChanged.addListener((changes, area) => {
   if (area !== "sync") return;
   mirrorToLocal();
   if ("enabled" in changes || "excludeDomains" in changes || "saveData" in changes) refreshRules();
-  // A removed key (newValue undefined) means the default applies, not "off".
-  if ("enabled" in changes) updateIcon(!!(changes.enabled.newValue ?? DEFAULTS.enabled));
+  // Removed or malformed enabled values use the shared default. Do not use
+  // truthiness here: e.g. the corrupt string "false" is truthy but is not a
+  // valid boolean setting.
+  if ("enabled" in changes) {
+    const picked = pickSettings({ enabled: changes.enabled.newValue });
+    updateIcon(Object.prototype.hasOwnProperty.call(picked, "enabled")
+      ? picked.enabled
+      : DEFAULTS.enabled);
+  }
 });
 
 // ── Extension icon ────────────────────────────────────────────────────────────
@@ -581,7 +628,7 @@ function doRefreshRules(finish, generation) {
       // synchronous throw in either path must still reach finish() (the
       // async callback below completes via its own finally block).
       try {
-        const opts = { ...DEFAULTS, ...(rawOpts || {}) };
+        const opts = { ...DEFAULTS, ...pickSettings(rawOpts) };
 
         // Excluded sites are never proxied, so they keep their own CSP. DNR rejects the
         // whole update on an invalid domain, so only well-formed DNS hostnames are
@@ -590,7 +637,7 @@ function doRefreshRules(finish, generation) {
         // content layers skip image proxying.
         const excluded = String(opts.excludeDomains || "").split(/[,\s]+/)
           .map(normalizeDomainToken)
-          .filter(function(s) { return /^[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)*$/.test(s); });
+          .filter(isValidDnrDomain);
         const excludedDomainList = Array.from(new Set(excluded));
         const cspCondition = { resourceTypes: ["main_frame", "sub_frame"] };
         if (excludedDomainList.length) {

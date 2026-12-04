@@ -1,5 +1,6 @@
 import {
   DEFAULTS, markPresetButtons, normalizeQuality, normalizeWidth, parseDomains,
+  pickSettings,
   parseTypedInteger, reloadWebTab
 } from "./defaults.js";
 
@@ -154,6 +155,18 @@ function callStorage(read) {
   catch (error) { return Promise.reject(error); }
 }
 
+// Read the effective settings snapshot used by the interception layers. A raw
+// storage object may contain malformed primitive values; reload decisions must
+// compare against the same defaults/type filtering as the runtime consumers.
+async function readCurrentSettings() {
+  try {
+    const stored = await chrome.storage.sync.get(DEFAULTS);
+    return { ...DEFAULTS, ...pickSettings(stored) };
+  } catch {
+    return null;
+  }
+}
+
 async function load() {
   const [settingsResult, statsResult] = await Promise.allSettled([
     callStorage(() => chrome.storage.sync.get(DEFAULTS)),
@@ -163,7 +176,7 @@ async function load() {
   // must not replace a successful read from the other with fallback values.
   const d = settingsResult.status === "fulfilled" ? settingsResult.value : DEFAULTS;
   const s = statsResult.status === "fulfilled" ? statsResult.value : { stats: EMPTY_STATS };
-  applySettings({ ...DEFAULTS, ...(d || {}), ...initialSyncOverrides });
+  applySettings({ ...DEFAULTS, ...pickSettings(d), ...pickSettings(initialSyncOverrides) });
   // Only read during this first overlay; clear so stale entries do not
   // linger for the life of the settings tab.
   for (const k of Object.keys(initialSyncOverrides)) delete initialSyncOverrides[k];
@@ -181,28 +194,37 @@ load().then(restoreStartupControls, restoreStartupControls);
 // service-worker statistics flushes while this tab remains open.
 chrome.storage.onChanged.addListener((changes, area) => {
   if (area === "sync") {
+    // Treat incremental updates like initial snapshots: unknown keys are
+    // ignored, while removed or malformed known values fall back to defaults.
+    const changedSettings = {};
     for (const [key, change] of Object.entries(changes)) {
-      const value = change.newValue ?? DEFAULTS[key];
-      if (initialLoadPending) initialSyncOverrides[key] = value;
+      if (!Object.prototype.hasOwnProperty.call(DEFAULTS, key)) continue;
+      const value = change.newValue === undefined ? DEFAULTS[key] : change.newValue;
+      const picked = pickSettings({ [key]: value });
+      const normalized = Object.prototype.hasOwnProperty.call(picked, key)
+        ? picked[key]
+        : DEFAULTS[key];
+      changedSettings[key] = normalized;
+      if (initialLoadPending) initialSyncOverrides[key] = normalized;
     }
-    if ("enabled" in changes) {
-      enabledEl.checked = !!(changes.enabled.newValue ?? DEFAULTS.enabled);
+    if (Object.prototype.hasOwnProperty.call(changedSettings, "enabled")) {
+      enabledEl.checked = !!changedSettings.enabled;
     }
-    if ("grayscale" in changes) {
-      grayscaleEl.checked = !!(changes.grayscale.newValue ?? DEFAULTS.grayscale);
+    if (Object.prototype.hasOwnProperty.call(changedSettings, "grayscale")) {
+      grayscaleEl.checked = !!changedSettings.grayscale;
     }
-    if ("saveData" in changes) {
-      saveDataEl.checked = !!(changes.saveData.newValue ?? DEFAULTS.saveData);
+    if (Object.prototype.hasOwnProperty.call(changedSettings, "saveData")) {
+      saveDataEl.checked = !!changedSettings.saveData;
     }
-    if ("excludeDomains" in changes && !excludeDirty) {
-      excludeEl.value = String(changes.excludeDomains.newValue ?? DEFAULTS.excludeDomains);
+    if (Object.prototype.hasOwnProperty.call(changedSettings, "excludeDomains") && !excludeDirty) {
+      excludeEl.value = changedSettings.excludeDomains;
     }
-    if ("quality" in changes) {
-      savedQuality = normalizeQuality(changes.quality.newValue);
+    if (Object.prototype.hasOwnProperty.call(changedSettings, "quality")) {
+      savedQuality = normalizeQuality(changedSettings.quality);
       setQualityUI(savedQuality, { keepTypedValue: true });
     }
-    if ("maxWidth" in changes) {
-      savedWidth = normalizeWidth(changes.maxWidth.newValue);
+    if (Object.prototype.hasOwnProperty.call(changedSettings, "maxWidth")) {
+      savedWidth = normalizeWidth(changedSettings.maxWidth);
       setWidthUI(savedWidth, { keepTypedValue: true });
     }
   } else if (area === "local" && changes.stats) {
@@ -313,8 +335,7 @@ async function save() {
   const quality = readQuality();
   const maxWidth = readWidth();
   const excludeDomains = (excludeEl.value || "").trim();
-  let current = null;
-  try { current = await chrome.storage.sync.get(DEFAULTS); } catch {}
+  const current = await readCurrentSettings();
   try {
     await chrome.storage.sync.set({
       quality,
@@ -336,8 +357,7 @@ async function save() {
   // Quality, width, and image-exclusion changes cannot affect the current page
   // while compression is disabled. Save them without an unnecessary reload;
   // if the previous settings could not be read, reload conservatively.
-  const compressionWasEnabled = !current ||
-    !!(current.enabled ?? DEFAULTS.enabled);
+  const compressionWasEnabled = !current || current.enabled;
   if (urlSettingsChanged && compressionWasEnabled) {
     await reloadWebTab({ fallbackToRecent: true });
   }
@@ -355,8 +375,7 @@ async function save() {
 // ── Reset ─────────────────────────────────────────────────────────────────────
 
 async function resetAll() {
-  let current = null;
-  try { current = await chrome.storage.sync.get(DEFAULTS); } catch {}
+  const current = await readCurrentSettings();
   try {
     await chrome.storage.sync.set(DEFAULTS);
   } catch {
@@ -364,11 +383,12 @@ async function resetAll() {
     return;
   }
   const affectsCurrentPage = !current ||
-    !!current.enabled !== DEFAULTS.enabled ||
+    current.enabled !== DEFAULTS.enabled ||
     normalizeQuality(current.quality) !== DEFAULTS.quality ||
     normalizeWidth(current.maxWidth) !== DEFAULTS.maxWidth ||
-    normalizeDomainsKey(current.excludeDomains ?? DEFAULTS.excludeDomains) !== normalizeDomainsKey(DEFAULTS.excludeDomains) ||
-    !!current.grayscale !== DEFAULTS.grayscale;
+    normalizeDomainsKey(current.excludeDomains) !== normalizeDomainsKey(DEFAULTS.excludeDomains) ||
+    current.grayscale !== DEFAULTS.grayscale ||
+    current.fallbackToOrigin !== DEFAULTS.fallbackToOrigin;
   applySettings(DEFAULTS);
   if (affectsCurrentPage) await reloadWebTab({ fallbackToRecent: true });
   showToast("Reset to defaults");

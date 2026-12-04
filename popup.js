@@ -1,4 +1,7 @@
-import { DEFAULTS, markPresetButtons, normalizeQuality, parseDomains, reloadWebTab } from "./defaults.js";
+import {
+  DEFAULTS, markPresetButtons, normalizeQuality, parseDomains, pickSettings,
+  reloadWebTab
+} from "./defaults.js";
 
 const $ = id => document.getElementById(id);
 
@@ -77,7 +80,7 @@ async function load() {
   }
   // A storage.onChanged event can beat this asynchronous read. Overlay those
   // newer values so the older snapshot cannot roll the UI back.
-  state = { ...DEFAULTS, ...(stored || {}), ...initialSyncOverrides };
+  state = { ...DEFAULTS, ...pickSettings(stored), ...pickSettings(initialSyncOverrides) };
   // The overlay map is only read by this first load; drop it so the stale
   // entries cannot linger for the life of the popup.
   for (const k of Object.keys(initialSyncOverrides)) delete initialSyncOverrides[k];
@@ -256,11 +259,24 @@ settingsBtn.addEventListener("click", () => {
 chrome.storage.onChanged.addListener((changes, area) => {
   if (area !== "sync") return;
   // Apply directly from the change payload — no redundant storage re-read.
-  for (const [k, v] of Object.entries(changes)) {
-    const value = v.newValue ?? DEFAULTS[k];
-    state[k] = value;
-    if (initialLoadPending) initialSyncOverrides[k] = value;
+  // Unknown keys are ignored; removed or malformed known values use defaults,
+  // matching the normalization of a fresh storage snapshot.
+  const changedSettings = {};
+  for (const [key, change] of Object.entries(changes)) {
+    if (!Object.prototype.hasOwnProperty.call(DEFAULTS, key)) continue;
+    const value = change.newValue === undefined ? DEFAULTS[key] : change.newValue;
+    const picked = pickSettings({ [key]: value });
+    const normalized = Object.prototype.hasOwnProperty.call(picked, key)
+      ? picked[key]
+      : DEFAULTS[key];
+    changedSettings[key] = normalized;
+    state[key] = normalized;
+    if (initialLoadPending) initialSyncOverrides[key] = normalized;
   }
+  // Ignore sync events containing only unrelated keys; there is no UI state to refresh.
+  if (Object.keys(changedSettings).length === 0) return;
   applyUI(state);
-  if ("excludeDomains" in changes) renderSiteUI(state);
+  if (Object.prototype.hasOwnProperty.call(changedSettings, "excludeDomains")) {
+    renderSiteUI(state);
+  }
 });

@@ -14,6 +14,7 @@ permissions:
 
 jobs:
   keep-alive:
+    if: github.ref_type == 'branch'
     name: Create keep-alive commit
     runs-on: ubuntu-latest
     timeout-minutes: 5

@@ -150,9 +150,9 @@ function refreshRules() {
 
 // ── Local settings mirror ─────────────────────────────────────────────────────
 // Content scripts read from storage.local (key "bhOpts") rather than
-// storage.sync. Local reads take ~5 ms vs ~30-80 ms for sync — every ms saved
-// here is a window where the browser might start fetching an original image
-// before prehook can intercept it. The service worker keeps bhOpts current.
+// waiting for a storage.sync read on every page. This avoids a sync-storage
+// round trip on the normal startup path; actual storage latency depends on the
+// browser and device. The service worker keeps bhOpts current.
 function mirrorToLocal() {
   if (mirroring) { pendingMirror = true; return; }
   mirroring = true;

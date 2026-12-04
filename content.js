@@ -293,8 +293,18 @@
 
   function publishSettings() {
     if (destroyed || !opts) return;
+    // DOM events are observable by page scripts. Publish only the settings the
+    // MAIN-world interceptor consumes; Save-Data is handled by the service worker.
+    const mainWorldSettings = {
+      enabled: opts.enabled,
+      quality: opts.quality,
+      grayscale: opts.grayscale,
+      maxWidth: opts.maxWidth,
+      excludeDomains: opts.excludeDomains,
+      fallbackToOrigin: opts.fallbackToOrigin
+    };
     document.dispatchEvent(new CustomEvent(SETTINGS_EVENT, {
-      detail: JSON.stringify(opts)
+      detail: JSON.stringify(mainWorldSettings)
     }));
   }
 
@@ -414,7 +424,13 @@
       if (candidate.desc !== originals[index].desc) return false;
       const current = resolveImage(candidate.url);
       const original = resolveImage(originals[index].url);
-      if (!current || !original) return false;
+      // Candidates that were not rewritten (for example data: or blob: URLs)
+      // remain byte-for-byte unchanged in rewriteSrcsetValue(). They are valid
+      // members of a mixed srcset and must not prevent the proxied HTTP
+      // candidates beside them from matching their saved originals.
+      if (!current || !original) {
+        return candidate.url === originals[index].url;
+      }
       if (isProxyHost(current.hostname)) {
         const sourceUrl = current.searchParams.get("url");
         const source = sourceUrl ? resolveImage(sourceUrl) : null;
@@ -653,6 +669,9 @@
     // Only <img>/<source> are image candidates. Generic elements reach here via
     // the data-*/style selectors; returning early keeps them out of doneImg.
     if (el.tagName !== "IMG" && el.tagName !== "SOURCE") return;
+    // Media <source> elements never reach here (processCandidate and the mutation
+    // filter both send only <picture> sources), but keep that rule explicit.
+    if (el.tagName === "SOURCE" && el.parentElement?.tagName !== "PICTURE") return;
     if (el.getAttribute(RESTORED_ATTR) === "1") return; // failed proxy: keep the restored original
     if (!opts?.enabled) return;
 
@@ -663,31 +682,28 @@
       el.setAttribute("loading", "lazy");
     }
 
-    if (el.tagName === "IMG" ||
-        (el.tagName === "SOURCE" && el.parentElement?.tagName === "PICTURE")) {
-      // src — <img> and <picture><source> are handled identically. Parser-
-      // created values bypass prehook's property patches, and this isolated
-      // world has its own DOM wrappers, so the MAIN-world hooks never run for
-      // this write. Media <source> elements never reach here.
-      const src = el.getAttribute("src");
-      const u = src ? resolveImage(src) : null;
-      if (u && !shouldSkip(u)) {
-        rememberOriginal(el, u.href, null);
-        el.setAttribute("src", buildProxyUrl(u.href));
-      } else {
-        clearStaleOriginal(el, false);
-      }
+    // src — <img> and <picture><source> are handled identically. Parser-
+    // created values bypass prehook's property patches, and this isolated
+    // world has its own DOM wrappers, so the MAIN-world hooks never run for
+    // this write. Media <source> elements never reach here.
+    const src = el.getAttribute("src");
+    const u = src ? resolveImage(src) : null;
+    if (u && !shouldSkip(u)) {
+      rememberOriginal(el, u.href, null);
+      el.setAttribute("src", buildProxyUrl(u.href));
+    } else {
+      clearStaleOriginal(el, false);
+    }
 
-      // srcset — the cache short-circuits re-parsing, and setIfChanged()
-      // avoids rewriting an identical value.
-      const ss = el.getAttribute("srcset");
-      if (ss) {
-        const rewritten = rewriteSrcsetValue(ss, el, srcsetCache);
-        setIfChanged(el, "srcset", ss, rewritten);
-        if (rewritten === ss) clearStaleOriginal(el, true);
-      } else {
-        clearStaleOriginal(el, true);
-      }
+    // srcset — the cache short-circuits re-parsing, and setIfChanged()
+    // avoids rewriting an identical value.
+    const ss = el.getAttribute("srcset");
+    if (ss) {
+      const rewritten = rewriteSrcsetValue(ss, el, srcsetCache);
+      setIfChanged(el, "srcset", ss, rewritten);
+      if (rewritten === ss) clearStaleOriginal(el, true);
+    } else {
+      clearStaleOriginal(el, true);
     }
 
     // Mark done even when nothing was rewriteable (parity with rewriteBg):

@@ -1,6 +1,6 @@
 import {
-  DEFAULTS, markPresetButtons, normalizeQuality, parseDomains, pickSettings,
-  reloadWebTab
+  DEFAULTS, markPresetButtons, normalizeQuality, normalizeSettingChanges,
+  parseDomains, pickSettings, reloadWebTab
 } from "./defaults.js";
 
 const $ = id => document.getElementById(id);
@@ -30,7 +30,12 @@ startupControls.forEach(control => { control.disabled = true; });
 // disabled extension appeared enabled after toggling grayscale).
 let state = { ...DEFAULTS };
 let initialLoadPending = true;
+let settingsLoaded = false;
 const initialSyncOverrides = Object.create(null);
+// True once the stored exclusion list is known: after a successful initial read,
+// or when a storage change carries excludeDomains. Writing the list while it is
+// unknown would replace every stored entry with the defaults or the current host.
+let excludeListKnown = false;
 let currentHost  = "";
 let currentIsWeb = false;
 
@@ -73,9 +78,12 @@ async function load() {
   let stored;
   try {
     stored = await chrome.storage.sync.get(DEFAULTS);
+    settingsLoaded = true;
+    excludeListKnown = true;
   } catch {
     // A rejected storage read must not leave the popup stuck on the
     // "Checking status…" placeholder — fall back to the shared defaults.
+    // The exclusion list stays unknown, so the exclude action is disabled.
     stored = DEFAULTS;
   }
   // A storage.onChanged event can beat this asynchronous read. Overlay those
@@ -92,7 +100,7 @@ async function load() {
 function restoreStartupControls() {
   startupControls.forEach(control => {
     control.disabled = startupDisabledStates.get(control) ||
-      (control === excludeBtn && !currentIsWeb);
+      (control === excludeBtn && (!currentIsWeb || !excludeListKnown));
   });
 }
 load().then(restoreStartupControls, restoreStartupControls);
@@ -127,7 +135,7 @@ grayscaleEl.addEventListener("change", async () => {
     return;
   }
   state.grayscale = grayscale;
-  if (state.enabled) showNudge();
+  if (!settingsLoaded || state.enabled) showNudge();
 });
 
 // ── Quality presets ───────────────────────────────────────────────────────────
@@ -147,7 +155,12 @@ presetBtns.forEach(btn => {
       return;
     }
     state.quality = quality;
-    if (state.enabled && quality !== previousQuality) await reloadWebTab();
+    // When the initial read failed, state.quality is only a UI fallback, not
+    // proof of the quality currently used by the open page. Reload after a
+    // successful write rather than accidentally leaving stale proxy URLs.
+    if (!settingsLoaded || (state.enabled && quality !== previousQuality)) {
+      await reloadWebTab();
+    }
     window.close();
   });
 });
@@ -210,7 +223,7 @@ function renderSiteUI(d) {
 // ── Exclude / re-include current site ────────────────────────────────────────
 
 excludeBtn.addEventListener("click", async () => {
-  if (!currentIsWeb || !currentHost) return;
+  if (!currentIsWeb || !currentHost || !excludeListKnown) return;
   // `state` is kept current by the storage.onChanged listener below, so no
   // redundant storage.sync read is needed here.
   const list = new Set(parseDomains(state.excludeDomains));
@@ -259,24 +272,19 @@ settingsBtn.addEventListener("click", () => {
 chrome.storage.onChanged.addListener((changes, area) => {
   if (area !== "sync") return;
   // Apply directly from the change payload — no redundant storage re-read.
-  // Unknown keys are ignored; removed or malformed known values use defaults,
-  // matching the normalization of a fresh storage snapshot.
-  const changedSettings = {};
-  for (const [key, change] of Object.entries(changes)) {
-    if (!Object.prototype.hasOwnProperty.call(DEFAULTS, key)) continue;
-    const value = change.newValue === undefined ? DEFAULTS[key] : change.newValue;
-    const picked = pickSettings({ [key]: value });
-    const normalized = Object.prototype.hasOwnProperty.call(picked, key)
-      ? picked[key]
-      : DEFAULTS[key];
-    changedSettings[key] = normalized;
-    state[key] = normalized;
-    if (initialLoadPending) initialSyncOverrides[key] = normalized;
-  }
+  // Unknown keys are ignored; removed or malformed known values use defaults.
+  const changedSettings = normalizeSettingChanges(changes);
   // Ignore sync events containing only unrelated keys; there is no UI state to refresh.
   if (Object.keys(changedSettings).length === 0) return;
+  for (const [key, value] of Object.entries(changedSettings)) {
+    state[key] = value;
+    if (initialLoadPending) initialSyncOverrides[key] = value;
+  }
   applyUI(state);
   if (Object.prototype.hasOwnProperty.call(changedSettings, "excludeDomains")) {
+    // The change carries the full list, so the exclude action can be used again.
+    excludeListKnown = true;
+    if (!initialLoadPending) restoreStartupControls();
     renderSiteUI(state);
   }
 });

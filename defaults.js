@@ -105,6 +105,24 @@ export function parseTypedInteger(text) {
   return /^\d+$/.test(trimmed) ? Number(trimmed) : NaN;
 }
 
+// Normalizes the keys of a storage.onChanged payload exactly like a full snapshot:
+// unknown keys are ignored, and a removed or malformed recognized value resolves
+// to its shared default. Returns { key: normalizedValue } for recognized keys only.
+// Used by popup.js and options.js; content.js and service-worker.js keep their own
+// copies because classic scripts cannot import this module.
+export function normalizeSettingChanges(changes) {
+  const normalized = {};
+  for (const [key, change] of Object.entries(changes)) {
+    if (!Object.prototype.hasOwnProperty.call(DEFAULTS, key)) continue;
+    const value = change.newValue === undefined ? DEFAULTS[key] : change.newValue;
+    const picked = pickSettings({ [key]: value });
+    normalized[key] = Object.prototype.hasOwnProperty.call(picked, key)
+      ? picked[key]
+      : DEFAULTS[key];
+  }
+  return normalized;
+}
+
 // Normalizes an exclusion list (space/comma/whitespace separated) into bare
 // lowercase hostnames: optional scheme, path, and leading/trailing dots are
 // stripped. Shared by popup.js and options.js.

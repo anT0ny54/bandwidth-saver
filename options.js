@@ -1,7 +1,6 @@
 import {
-  DEFAULTS, markPresetButtons, normalizeQuality, normalizeWidth, parseDomains,
-  pickSettings,
-  parseTypedInteger, reloadWebTab
+  DEFAULTS, markPresetButtons, normalizeQuality, normalizeSettingChanges,
+  normalizeWidth, parseDomains, pickSettings, parseTypedInteger, reloadWebTab
 } from "./defaults.js";
 
 const $ = id => document.getElementById(id);
@@ -43,6 +42,9 @@ let savedWidth   = DEFAULTS.maxWidth;
 let initialLoadPending = true;
 const initialSyncOverrides = Object.create(null);
 let initialStatsChanged = false;
+// False when the initial settings read failed. Save would then write defaults
+// over the stored quality, width and exclusion list, so it stays blocked.
+let settingsLoaded = false;
 // True while the exclusion list holds edits that have not been saved. A change
 // arriving from the popup must not overwrite them, mirroring the custom
 // quality and width fields.
@@ -174,19 +176,22 @@ async function load() {
   ]);
   // Settings and statistics live in different storage areas. A failure in one
   // must not replace a successful read from the other with fallback values.
-  const d = settingsResult.status === "fulfilled" ? settingsResult.value : DEFAULTS;
+  settingsLoaded = settingsResult.status === "fulfilled";
+  const d = settingsLoaded ? settingsResult.value : DEFAULTS;
   const s = statsResult.status === "fulfilled" ? statsResult.value : { stats: EMPTY_STATS };
   applySettings({ ...DEFAULTS, ...pickSettings(d), ...pickSettings(initialSyncOverrides) });
   // Only read during this first overlay; clear so stale entries do not
   // linger for the life of the settings tab.
   for (const k of Object.keys(initialSyncOverrides)) delete initialSyncOverrides[k];
-  if (!initialStatsChanged) renderStats(s?.stats || EMPTY_STATS);
+  if (!initialStatsChanged) renderStats(s.stats || EMPTY_STATS);
   initialLoadPending = false;
+  if (!settingsLoaded) showToast("Couldn't load saved settings. Reload to edit.", "err");
 }
 function restoreStartupControls() {
   startupControls.forEach(control => {
     control.disabled = startupDisabledStates.get(control);
   });
+  if (!settingsLoaded) saveBtn.disabled = true;
 }
 load().then(restoreStartupControls, restoreStartupControls);
 
@@ -196,17 +201,8 @@ chrome.storage.onChanged.addListener((changes, area) => {
   if (area === "sync") {
     // Treat incremental updates like initial snapshots: unknown keys are
     // ignored, while removed or malformed known values fall back to defaults.
-    const changedSettings = {};
-    for (const [key, change] of Object.entries(changes)) {
-      if (!Object.prototype.hasOwnProperty.call(DEFAULTS, key)) continue;
-      const value = change.newValue === undefined ? DEFAULTS[key] : change.newValue;
-      const picked = pickSettings({ [key]: value });
-      const normalized = Object.prototype.hasOwnProperty.call(picked, key)
-        ? picked[key]
-        : DEFAULTS[key];
-      changedSettings[key] = normalized;
-      if (initialLoadPending) initialSyncOverrides[key] = normalized;
-    }
+    const changedSettings = normalizeSettingChanges(changes);
+    if (initialLoadPending) Object.assign(initialSyncOverrides, changedSettings);
     if (Object.prototype.hasOwnProperty.call(changedSettings, "enabled")) {
       enabledEl.checked = !!changedSettings.enabled;
     }
@@ -324,12 +320,17 @@ async function save() {
   const cw = customWidthEl.value.trim();
   const typedQuality = parseTypedInteger(cq);
   const typedWidth = parseTypedInteger(cw);
+  if (!settingsLoaded) {
+    // Enter in a custom field reaches save() even while its button is disabled.
+    showToast("Settings haven't loaded; reload to save", "err");
+    return;
+  }
   if (cq !== "" && !(typedQuality >= 1 && typedQuality <= 100)) {
-    showToast("Quality must be 1–100", "err");
+    showToast("Quality must be a whole number from 1 to 100", "err");
     return;
   }
   if (cw !== "" && !Number.isSafeInteger(typedWidth)) {
-    showToast("Width must be a safe whole number (0 or greater)", "err");
+    showToast("Width must be a whole number, 0 or greater", "err");
     return;
   }
   const quality = readQuality();
@@ -382,6 +383,10 @@ async function resetAll() {
     showToast("Couldn't reset settings", "err");
     return;
   }
+  // A successful full reset establishes a complete, known settings snapshot
+  // even when the initial read failed. Let the user continue editing without
+  // having to close and reopen the settings page.
+  settingsLoaded = true;
   const affectsCurrentPage = !current ||
     current.enabled !== DEFAULTS.enabled ||
     normalizeQuality(current.quality) !== DEFAULTS.quality ||
@@ -390,6 +395,7 @@ async function resetAll() {
     current.grayscale !== DEFAULTS.grayscale ||
     current.fallbackToOrigin !== DEFAULTS.fallbackToOrigin;
   applySettings(DEFAULTS);
+  restoreStartupControls();
   if (affectsCurrentPage) await reloadWebTab({ fallbackToRecent: true });
   showToast("Reset to defaults");
 }

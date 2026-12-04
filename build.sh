@@ -236,6 +236,17 @@ if missing:
     raise SystemExit(f"ERROR: could not extract 'normalizeDomainToken' from {', '.join(missing)}")
 if len({re.sub(r"\s+", " ", body).strip() for _, body in copies}) != 1:
     raise SystemExit("ERROR: shared code 'normalizeDomainToken' differs across the four files")
+# The settings validator and its key sets are copied into all four files (the
+# classic service worker and MAIN world cannot import defaults.js). Compare every
+# copy so a fix to one cannot silently miss the others.
+for name in ("isValidSettingValue", "pickSettings"):
+    bodies = [fn_block(src, name) for _, src in all_sources]
+    if None in bodies or len({re.sub(r"\s+", " ", b).strip() for b in bodies}) != 1:
+        raise SystemExit(f"ERROR: shared code '{name}' differs across the four files")
+for name in ("BOOLEAN_SETTING_KEYS", "NUMERIC_SETTING_KEYS"):
+    bodies = [const_block(src, name) for _, src in all_sources]
+    if None in bodies or len({re.sub(r"\s+", " ", b).strip() for b in bodies}) != 1:
+        raise SystemExit(f"ERROR: shared constant '{name}' differs across the four files")
 for name in ("isSrcsetSpace", "isSrcsetSeparator"):
     bodies = [const_block(src, name) for src in (content_src, prehook_src)]
     if None in bodies or len({re.sub(r"\s+", " ", b).strip() for b in bodies}) != 1:

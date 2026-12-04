@@ -22,6 +22,7 @@
       --accent-soft: rgba(8,145,178,.13);
       --ok: #22c55e;
       --ok-soft: rgba(34,197,94,.12);
+      --warn: #fbbf24;
       --warn-soft: rgba(245,158,11,.12);
       --danger: #ef4444;
       --danger-soft: rgba(239,68,68,.12);
@@ -43,6 +44,7 @@
         --accent-soft: rgba(8,145,178,.09);
         --ok: #15803d;
         --ok-soft: rgba(21,128,61,.09);
+        --warn: #b45309;
         --danger: #dc2626;
         --danger-soft: rgba(220,38,38,.09);
         --off: #9aa8bb;
@@ -406,7 +408,7 @@
     .toast.show { opacity: 1; transform: translateY(0); }
     .toast.ok { border-color: rgba(34,197,94,.35); background: var(--ok-soft); color: var(--ok); }
     .toast.err { border-color: rgba(239,68,68,.35); background: var(--danger-soft); color: var(--danger); }
-    .toast.warn { border-color: rgba(245,158,11,.35); background: var(--warn-soft); color: #b45309; }
+    .toast.warn { border-color: rgba(245,158,11,.35); background: var(--warn-soft); color: var(--warn); }
 
     @media (prefers-reduced-motion: reduce) {
       *, *::before, *::after { scroll-behavior: auto !important; transition-duration: .001ms !important; }
@@ -590,7 +592,7 @@
             </div>
             <div class="advanced-item">
               <div class="advanced-label">Custom max width (px, 0 = no limit)</div>
-              <input id="customWidth" class="input" type="number" min="0" step="10" placeholder="e.g. 1440" inputmode="numeric">
+              <input id="customWidth" class="input" type="number" min="0" step="1" placeholder="e.g. 1440" inputmode="numeric">
               <div class="hint">Overrides the width preset when a valid value is entered.</div>
             </div>
           </div>

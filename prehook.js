@@ -72,10 +72,10 @@
   const ORIGINAL_PRELOAD_IMAGESRCSET_ATTR = "data-bw-original-preload-imagesrcset";
   const APPLIED_PRELOAD_IMAGESRCSET_ATTR = "data-bw-applied-preload-imagesrcset";
   const PENDING_PRELOAD_IMAGESRCSET_ATTR = "data-bh-preload-imagesrcset";
-  // Written only by content.js (which owns data-srcset fallback state), but
-  // cleared here too: when a restored element is reused for a new source,
-  // restoredAssignment() wipes every restore marker and this one must not
-  // survive to mislead a later restore.
+  // Written by content.js, which owns data-srcset fallback state. When a lazy
+  // loader copies the current proxied data-srcset into srcset on a restored
+  // image, restoredAssignment() promotes this exact original to the regular
+  // srcset fallback before clearing the other restore markers.
   const ORIGINAL_DATA_SRCSET_ATTR = "data-bw-original-data-srcset";
   const RESTORED_STATE_ATTRS = [
     "data-bw-restored", RESTORED_SRC_ATTR, RESTORED_SRCSET_ATTR,
@@ -85,6 +85,10 @@
 
   const safeURL = (u, base = document.baseURI) => {
     try { return new URL(u, base); } catch { return null; }
+  };
+  const resolveImage = u => {
+    const resolved = safeURL(u);
+    return resolved && /^https?:$/.test(resolved.protocol) ? resolved : null;
   };
   // Reduces one exclusion entry to the bare hostname that page hosts are matched
   // against. Optional scheme and path, a leading "*." or dots, and trailing dots
@@ -124,10 +128,10 @@
     const numericValue = value =>
       (typeof value === "number" || (typeof value === "string" && value.trim() !== ""))
         ? Number(value) : NaN;
-    const rawQuality = numericValue(opts.quality ?? DEFAULTS.quality);
+    const rawQuality = numericValue(opts.quality);
     const quality = Math.max(1, Math.min(100,
       Number.isFinite(rawQuality) ? Math.trunc(rawQuality) : DEFAULTS.quality));
-    const rawMaxWidth = numericValue(opts.maxWidth ?? DEFAULTS.maxWidth);
+    const rawMaxWidth = numericValue(opts.maxWidth);
     const truncatedMaxWidth = Math.trunc(rawMaxWidth);
     // Validate the raw value before truncation: Math.trunc(-0.5) is -0,
     // which compares >= 0 and would otherwise disable the width cap.
@@ -139,7 +143,6 @@
     // repeatedly invalidating caches or looking like a settings change.
     // pickSettings() already enforces boolean types; do not truthiness-coerce
     // malformed strings/numbers into a valid-looking setting here.
-    opts.excludeDomains = String(opts.excludeDomains ?? DEFAULTS.excludeDomains);
     opts.quality = quality;
     opts.maxWidth = maxWidth;
     proxyConfig = { base: WSRV_PROXY, quality, maxWidth, grayscale: opts.grayscale };
@@ -204,7 +207,25 @@
     const matches = src ? sameResolvedUrl(text, expected) : text === expected;
     if (matches) return "keep";
 
+    // A lazy loader commonly copies data-srcset into srcset after a failed
+    // proxy was restored. The copied value is already proxied, so it is a new
+    // srcset assignment and must clear the restored marker; however, the
+    // original stored for data-srcset is still the correct fallback for this
+    // exact copied candidate list. Carry it into both fallback slots before
+    // clearing the stale restore state, or a later proxy error cannot restore
+    // either attribute to its original URLs.
+    const originalDataSrcset = el.getAttribute(ORIGINAL_DATA_SRCSET_ATTR);
+    const copiedLazySrcset = !src && kind === "srcset" &&
+      text === el.getAttribute("data-srcset") &&
+      proxySrcsetMatchesOriginal(text, originalDataSrcset)
+      ? originalDataSrcset
+      : null;
+
     for (const attr of RESTORED_STATE_ATTRS) el.removeAttribute(attr);
+    if (copiedLazySrcset) {
+      setAttr.call(el, ORIGINAL_SRCSET_ATTR, copiedLazySrcset);
+      setAttr.call(el, ORIGINAL_DATA_SRCSET_ATTR, copiedLazySrcset);
+    }
     return "continue";
   }
 
@@ -484,6 +505,40 @@
       if (url) out.push({ url, desc });
     }
     return out;
+  }
+
+  function containsProxyUrl(value, isSrcset = false) {
+    if (!value) return false;
+    const candidates = isSrcset ? parseSrcset(value).map(item => item.url) : [value];
+    return candidates.some(candidate => isProxyHost(resolveImage(candidate)?.hostname));
+  }
+
+  // True when a current srcset is the proxied form of a saved original. This
+  // lets a lazy-loader's srcset copy keep its own fallback before a subsequent
+  // data-srcset reassignment replaces that attribute's separate original.
+  function proxySrcsetMatchesOriginal(proxyValue, originalValue) {
+    if (!containsProxyUrl(proxyValue, true) || !originalValue) return false;
+    const proxies = parseSrcset(proxyValue);
+    const originals = parseSrcset(originalValue);
+    if (!proxies.length || proxies.length !== originals.length) return false;
+    return proxies.every((candidate, index) => {
+      if (candidate.desc !== originals[index].desc) return false;
+      const current = resolveImage(candidate.url);
+      const original = resolveImage(originals[index].url);
+      // Candidates that were not rewritten (for example data: or blob: URLs)
+      // remain byte-for-byte unchanged in rewriteSrcsetValue(). They are valid
+      // members of a mixed srcset and must not prevent the proxied HTTP
+      // candidates beside them from matching their saved originals.
+      if (!current || !original) {
+        return candidate.url === originals[index].url;
+      }
+      if (isProxyHost(current.hostname)) {
+        const sourceUrl = current.searchParams.get("url");
+        const source = sourceUrl ? resolveImage(sourceUrl) : null;
+        return !!source && source.href === original.href;
+      }
+      return current.href === original.href;
+    });
   }
 
   // Shared skip decision for a resolved absolute http(s) URL (srcset + src).

@@ -1,6 +1,6 @@
 import {
   DEFAULTS, markPresetButtons, normalizeQuality, normalizeSettingChanges,
-  parseDomains, pickSettings, reloadWebTab
+  parseDomains, pickSettings, reloadWebTab, withTimeout
 } from "./defaults.js";
 
 const $ = id => document.getElementById(id);
@@ -77,13 +77,16 @@ function updateEnabledUI(enabled) {
 async function load() {
   let stored;
   try {
-    stored = await chrome.storage.sync.get(DEFAULTS);
+    stored = await withTimeout(chrome.storage.sync.get(DEFAULTS), "Settings read");
+    if (!stored || typeof stored !== "object" || Array.isArray(stored)) {
+      throw new Error("Invalid settings snapshot");
+    }
     settingsLoaded = true;
     excludeListKnown = true;
   } catch {
-    // A rejected storage read must not leave the popup stuck on the
-    // "Checking status…" placeholder — fall back to the shared defaults.
-    // The exclusion list stays unknown, so the exclude action is disabled.
+    // A failed or silently dropped storage read must not leave the popup stuck
+    // on the "Checking status…" placeholder. The exclusion list stays unknown,
+    // so its action remains disabled until a complete list is received.
     stored = DEFAULTS;
   }
   // A storage.onChanged event can beat this asynchronous read. Overlay those
@@ -94,8 +97,12 @@ async function load() {
   for (const k of Object.keys(initialSyncOverrides)) delete initialSyncOverrides[k];
   initialLoadPending = false;
   applyUI(state);
-  await detectSite();
-  renderSiteUI(state);
+  // Site detection is independent of settings readiness. If a browser fork
+  // drops tabs.query's callback/promise, the rest of the popup must remain usable.
+  void detectSite().then(() => {
+    renderSiteUI(state);
+    restoreStartupControls();
+  }, () => restoreStartupControls());
 }
 function restoreStartupControls() {
   startupControls.forEach(control => {
@@ -178,8 +185,16 @@ reloadBtn.addEventListener("click", async () => {
 // later exclusion-list changes only re-render the pill/button.
 async function detectSite() {
   let tab;
-  try { [tab] = await chrome.tabs.query({ active: true, currentWindow: true }); }
-  catch { return; }
+  try {
+    [tab] = await withTimeout(
+      chrome.tabs.query({ active: true, currentWindow: true }),
+      "Active-tab lookup"
+    );
+  } catch {
+    siteNameEl.textContent = "Unavailable";
+    excludeBtn.disabled = true;
+    return;
+  }
 
   if (!tab?.url) {
     siteNameEl.textContent = "No active tab";

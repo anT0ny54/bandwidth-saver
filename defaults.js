@@ -133,20 +133,68 @@ export function parseDomains(text) {
     .filter(Boolean);
 }
 
+// Bounds a storage or extension-API read so a Chromium fork that drops its
+// callback cannot leave a settings action pending forever. Shared by popup.js
+// and options.js; a late settlement is ignored once the timeout has fired.
+export function withTimeout(promise, label, ms = 5000) {
+  let timer;
+  return Promise.race([
+    Promise.resolve(promise),
+    new Promise((_, reject) => {
+      timer = setTimeout(() => reject(new Error(`${label} timed out`)), ms);
+    })
+  ]).finally(() => clearTimeout(timer));
+}
+
+// Tab callbacks are deliberately bounded. A few Chromium forks can leave an
+// extension API operation pending without invoking its callback; callers must
+// not wait forever after a setting has already been saved. Callback form also
+// works in classic/older extension contexts that do not expose Promise APIs.
+const TAB_API_TIMEOUT_MS = 5000;
+function callTabsApi(invoke) {
+  return new Promise(resolve => {
+    let settled = false;
+    let timer;
+    const finish = (ok, value) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      resolve({ ok, value });
+    };
+    timer = setTimeout(() => finish(false), TAB_API_TIMEOUT_MS);
+    try {
+      invoke(value => {
+        const error = chrome.runtime.lastError;
+        finish(!error, value);
+      });
+    } catch {
+      finish(false);
+    }
+  });
+}
+
 // Reloads the web page the user is working on. The active tab wins when it is
 // an HTTP(S) page. With fallbackToRecent (used by the settings tab, which is
 // itself the active tab after opening from the popup) the most recently
 // accessed HTTP(S) tab in the same window is reloaded instead. Chromium added
 // Tab.lastAccessed in version 121; on older versions, use the nearest web tab
 // by tab-strip index rather than treating every candidate as equally recent.
-// Errors are swallowed: a failed reload only means the user reloads by hand.
+// Query and reload callbacks have independent watchdogs; errors/timeouts are
+// swallowed because the user can still reload the page manually.
 export async function reloadWebTab({ fallbackToRecent = false } = {}) {
   const isHttpUrl = url => /^https?:\/\//i.test(String(url || ""));
   try {
-    const tabs = await chrome.tabs.query({ currentWindow: true });
+    const query = await callTabsApi(callback =>
+      chrome.tabs.query({ currentWindow: true }, callback)
+    );
+    if (!query.ok || !Array.isArray(query.value)) return;
+    const tabs = query.value;
     const active = tabs.find(t => t.active);
+    const reload = async tabId => {
+      await callTabsApi(callback => chrome.tabs.reload(tabId, {}, callback));
+    };
     if (active?.id != null && isHttpUrl(active.url)) {
-      await chrome.tabs.reload(active.id);
+      await reload(active.id);
       return;
     }
     if (!fallbackToRecent) return;
@@ -174,6 +222,6 @@ export async function reloadWebTab({ fallbackToRecent = false } = {}) {
     });
 
     const page = pages[0];
-    if (page?.id != null) await chrome.tabs.reload(page.id);
+    if (page?.id != null) await reload(page.id);
   } catch {}
 }

@@ -116,10 +116,14 @@
   // repurposed as a media source, in which case every rewritten data-* URL must
   // be restored independently without guessing which attribute was active.
   const originalLazyAttributes = new WeakMap();
+  // Snapshot restored lazy values independently from src/srcset. A failed
+  // proxy remains sticky for its current source, but a page may later reuse
+  // the same element by assigning a different data-* image URL.
+  const restoredLazyValues = new WeakMap();
   const doneBg = new WeakSet();
-  // style attribute value right after our own background rewrite, so the
-  // mutation record that write triggers is not re-parsed.
-  const ownStyle = new WeakMap();
+  // Last inspected style attribute value. This suppresses our own write's
+  // mutation record and repeated scans after unrelated style-property churn.
+  const processedStyle = new WeakMap();
   // Keep the original/applied inline background pair so a late real settings
   // snapshot can rebuild a background URL that the defaults failsafe already
   // rewrote. The WeakMap does not retain detached elements.
@@ -258,10 +262,10 @@
     const numericValue = value =>
       (typeof value === "number" || (typeof value === "string" && value.trim() !== ""))
         ? Number(value) : NaN;
-    const rawQuality = numericValue(opts.quality ?? DEFAULTS.quality);
+    const rawQuality = numericValue(opts.quality);
     const quality = Math.max(1, Math.min(100,
       Number.isFinite(rawQuality) ? Math.trunc(rawQuality) : DEFAULTS.quality));
-    const rawMaxWidth = numericValue(opts.maxWidth ?? DEFAULTS.maxWidth);
+    const rawMaxWidth = numericValue(opts.maxWidth);
     const truncatedMaxWidth = Math.trunc(rawMaxWidth);
     // Validate the raw value before truncation: Math.trunc(-0.5) is -0,
     // which compares >= 0 and would otherwise disable the width cap.
@@ -273,7 +277,6 @@
     // repeatedly invalidating caches or looking like a settings change.
     // pickSettings() already enforces boolean types; do not truthiness-coerce
     // malformed strings/numbers into a valid-looking setting here.
-    opts.excludeDomains = String(opts.excludeDomains ?? DEFAULTS.excludeDomains);
     opts.quality = quality;
     opts.maxWidth = maxWidth;
     proxyConfig = { base: WSRV_PROXY, quality, maxWidth, grayscale: opts.grayscale };
@@ -475,6 +478,13 @@
     originalLazyAttributes.delete(el);
   }
 
+  function snapshotRestoredLazyValues(el) {
+    const values = new Map();
+    for (const name of LAZY_ATTRS) values.set(name, el.getAttribute(name));
+    values.set("data-srcset", el.getAttribute("data-srcset"));
+    restoredLazyValues.set(el, values);
+  }
+
   // Original-source metadata belongs to the currently assigned source, not to
   // every URL that has ever occupied the element. The srcset and data-srcset
   // originals are tracked independently; src metadata remains while the
@@ -507,12 +517,23 @@
     if (!currentMatches && !hasLazyFallback) el.removeAttribute(originalAttr);
   }
 
+  // Only a failed proxy request is restored. The image's currentSrc is the
+  // candidate that failed (including a <picture> source chosen by the <img>), so
+  // a broken placeholder such as a data: URI in src leaves every lazy attribute
+  // alone. Restoring them there would make the lazy loader fetch the unoptimized
+  // original later.
+  function failedCandidateIsProxy(img) {
+    const failed = resolveImage(img.currentSrc || "");
+    return !!failed && isProxyHost(failed.hostname);
+  }
+
   function restoreOriginalImage(el) {
     if (!opts?.fallbackToOrigin || !el || el.nodeType !== 1) return false;
     // Decide eligibility before touching any state: an element that cannot
     // be restored must not be left marked data-bw-restored or in the done
     // sets (only IMG/SOURCE can carry the saved original attributes).
     if (el.tagName !== "IMG" && el.tagName !== "SOURCE") return false;
+    if (el.tagName === "IMG" && !failedCandidateIsProxy(el)) return false;
 
     // An <img> inside <picture> may be loading a candidate from a sibling
     // <source>, so the failed proxy URL and saved original can live on that
@@ -547,13 +568,21 @@
     // A lazy loader can copy an already-proxied data-src/data-original URL
     // directly into img.src. In that case prehook sees an existing wsrv.nl URL
     // and cannot save an ORIGINAL_SRC_ATTR, but the lazy-attribute map still
-    // knows the exact source encoded by that proxy URL. Use it to restore src.
-    const lazySrcOriginal = lazyOriginals && Array.from(lazyOriginals).find(
-      ([, original]) => proxyUrlMatchesOriginal(currentSrc, original)
-    )?.[1];
-    const hasLazyFallback = !!lazyOriginals &&
-      Array.from(lazyOriginals).some(([name, original]) =>
-        proxyUrlMatchesOriginal(el.getAttribute(name), original));
+    // knows the exact source encoded by that proxy URL. Check both fallback
+    // conditions in one pass without allocating temporary entry arrays.
+    let lazySrcOriginal = null;
+    let hasLazyFallback = false;
+    if (lazyOriginals) {
+      for (const [name, original] of lazyOriginals) {
+        if (!lazySrcOriginal && proxyUrlMatchesOriginal(currentSrc, original)) {
+          lazySrcOriginal = original;
+        }
+        if (!hasLazyFallback && proxyUrlMatchesOriginal(el.getAttribute(name), original)) {
+          hasLazyFallback = true;
+        }
+        if (lazySrcOriginal && hasLazyFallback) break;
+      }
+    }
     if (!failedProxySrc && !failedProxySrcset && !failedProxyDataSrcset &&
         !lazySrcOriginal && !hasLazyFallback) {
       return false;
@@ -566,7 +595,6 @@
     // Never overwrite a newer, non-proxy data-srcset merely because srcset
     // still needs restoration from the saved lazy fallback.
     const dataSrcset = failedProxyDataSrcset ? originalDataSrcset : null;
-    if (!src && !srcset && !dataSrcset && !hasLazyFallback) return false;
 
     // Retain enough context to ignore an immediate retry of the same failed
     // proxy URL without permanently disabling this DOM element if a page later
@@ -604,12 +632,22 @@
     el.removeAttribute(ORIGINAL_SRC_ATTR);
     el.removeAttribute(ORIGINAL_SRCSET_ATTR);
     el.removeAttribute(ORIGINAL_DATA_SRCSET_ATTR);
+    // MutationObserver delivery happens after this stack, so the snapshot
+    // distinguishes our restoration writes from a later page-assigned source.
+    snapshotRestoredLazyValues(el);
     return true;
   }
 
+  // Image errors are reported on the <img>. A <source> target is routed to the
+  // <img> of its <picture> so the failed-candidate check runs once, on that <img>.
   document.addEventListener("error", event => {
     const t = event.target;
-    if (t && (t.tagName === "IMG" || t.tagName === "SOURCE")) restoreOriginalImage(t);
+    if (!t) return;
+    if (t.tagName === "IMG") restoreOriginalImage(t);
+    else if (t.tagName === "SOURCE" && t.parentElement?.tagName === "PICTURE") {
+      const img = t.parentElement.querySelector("img");
+      if (img) restoreOriginalImage(img);
+    }
   }, true);
 
   // Rewrites a srcset string; cached per element. A rewritten value maps to itself
@@ -656,6 +694,7 @@
   // Drops all restore state so a reused element is processed normally again.
   function releaseRestoredState(el) {
     for (const attr of RESTORED_STATE_ATTRS) el.removeAttribute(attr);
+    restoredLazyValues.delete(el);
     doneImg.delete(el);
     doneLazy.delete(el);
   }
@@ -726,7 +765,6 @@
 
   function rewriteLazy(el) {
     if (!el || doneLazy.has(el)) return;
-    if (el.getAttribute(RESTORED_ATTR) === "1") return; // failed proxy: keep the restored original
     if (!opts?.enabled) return;
 
     // STRICT IMAGE-ONLY: data-src/data-url/etc. are ambiguous on generic
@@ -749,8 +787,19 @@
     // and running it even when no attribute is currently rewriteable also purges
     // stale fallback metadata that no longer belongs to any assigned source.
     clearStaleOriginal(el, false);
+    const isRestored = el.getAttribute(RESTORED_ATTR) === "1";
+    let restoredValues = isRestored ? restoredLazyValues.get(el) : null;
+    // A marker can outlive this script after an extension reload. Establish a
+    // safe baseline rather than treating every existing lazy value as new.
+    if (isRestored && !restoredValues) {
+      snapshotRestoredLazyValues(el);
+      restoredValues = restoredLazyValues.get(el);
+    }
     for (const attr of Array.from(el.attributes)) {
       if (!lazyAttrSet.has(attr.name)) continue;
+      // Keep unchanged restored fallbacks sticky, but allow a genuinely new
+      // lazy URL to be proxied on an element that the page has reused.
+      if (isRestored && restoredValues?.get(attr.name) === attr.value) continue;
       const val = attr.value;
       const u = val && LAZY_URL_HINT_RE.test(val) ? resolveImage(val) : null;
       // Inspect the path, not the full URL: a query value such as
@@ -765,7 +814,8 @@
 
     // data-srcset — same per-element cache as normal srcset.
     const dss = el.getAttribute("data-srcset");
-    if (dss) {
+    const dataSrcsetUnchanged = isRestored && restoredValues?.get("data-srcset") === dss;
+    if (dss && !dataSrcsetUnchanged) {
       // A lazy loader may have copied the current proxied data-srcset into
       // srcset. Preserve that candidate's original separately before a newer
       // data-srcset assignment replaces ORIGINAL_DATA_SRCSET_ATTR.
@@ -797,6 +847,13 @@
     // Same re-arm as rewriteImg: nothing rewriteable right now still marks
     // the element done; a later attribute change arrives as a mutation that
     // deletes it from doneLazy first.
+    // Refresh the snapshot after both rewritten and skipped assignments. This
+    // prevents our own proxy write from being mistaken for a page reassignment
+    // and lets future changes to the same lazy attribute be detected.
+    if (isRestored && restoredValues) {
+      for (const name of LAZY_ATTRS) restoredValues.set(name, el.getAttribute(name));
+      restoredValues.set("data-srcset", el.getAttribute("data-srcset"));
+    }
     doneLazy.add(el);
   }
 
@@ -819,12 +876,22 @@
     // doneBg before reprocessing, so marking it done here is safe.
     const bg = el.hasAttribute("style") ? el.style?.backgroundImage : "";
     const previousBackground = originalBackgrounds.get(el);
-    // Keep the saved source when only an unrelated inline style property
-    // changed. Drop it when the page replaced background-image itself.
-    if (previousBackground && bg !== previousBackground.applied) {
-      originalBackgrounds.delete(el);
+    // An unrelated inline style mutation may re-queue this element even though
+    // its background-image is still our exact proxy URL. Preserve the original
+    // fallback and skip parsing/building that URL again.
+    if (previousBackground && bg === previousBackground.applied) {
+      processedStyle.set(el, el.getAttribute("style"));
+      doneBg.add(el);
+      return;
     }
-    if (!bg) { doneBg.add(el); return; }
+    // Drop the saved source only when the page actually replaced or removed
+    // background-image. A later fallback must never overwrite that assignment.
+    if (previousBackground) originalBackgrounds.delete(el);
+    if (!bg) {
+      processedStyle.set(el, el.getAttribute("style"));
+      doneBg.add(el);
+      return;
+    }
 
     // Rewrite every HTTP(S) url(...) token while preserving gradients, CSS
     // variables, quoted URLs, and non-HTTP resources.
@@ -845,11 +912,13 @@
         original: bg,
         applied: el.style.backgroundImage
       });
-      ownStyle.set(el, el.getAttribute("style"));
     }
-    // Re-mark done either way so unrelated later style mutations don't re-run
-    // the regex on every batch. A real change to background-image arrives as a
-    // new mutation, which deletes the element from doneBg before reprocessing.
+    // Remember the resulting style attribute for both rewritten and untouched
+    // backgrounds. This ignores our own write and avoids repeated work when a
+    // page changes an unrelated inline property while the background is stable.
+    processedStyle.set(el, el.getAttribute("style"));
+    // Re-mark done either way. A real background change arrives as a new
+    // mutation, which deletes the element from doneBg before reprocessing.
     doneBg.add(el);
   }
 
@@ -1104,7 +1173,7 @@
     if (background && el.style?.backgroundImage === background.applied) {
       el.style.backgroundImage = background.original;
       originalBackgrounds.delete(el);
-      ownStyle.delete(el);
+      processedStyle.delete(el);
     }
   }
 
@@ -1193,15 +1262,33 @@
             clearStaleOriginal(t, isSrcset);
           }
         } else if (m.attributeName === "style") {
-          // Our own rewrite already produced this exact style value.
-          if (ownStyle.get(t) === t.getAttribute("style")) continue;
+          // This exact style value was already inspected, either after our own
+          // rewrite or after an unrelated property change with a stable bg.
+          if (processedStyle.get(t) === t.getAttribute("style")) continue;
           doneBg.delete(t);
           bgTargets.add(t);
         } else if ((t.tagName === "IMG" ||
                      (t.tagName === "SOURCE" && t.parentElement?.tagName === "PICTURE")) &&
                    (lazyAttrSet.has(m.attributeName) || m.attributeName === "data-srcset")) {
-          // Restored originals must not be re-proxied; keep them marked done.
-          if (t.getAttribute(RESTORED_ATTR) === "1") continue;
+          // A restored element keeps its current lazy values sticky, but a
+          // different value is a new page assignment and may be optimized.
+          // Snapshot comparison also ignores our own restoration/proxy writes.
+          if (t.getAttribute(RESTORED_ATTR) === "1") {
+            let restoredValues = restoredLazyValues.get(t);
+            // Be conservative when a restored marker survives an extension
+            // reload: learn the current baseline instead of re-proxying it.
+            if (!restoredValues) {
+              snapshotRestoredLazyValues(t);
+              restoredValues = restoredLazyValues.get(t);
+              continue;
+            }
+            if (restoredValues.get(m.attributeName) === t.getAttribute(m.attributeName)) {
+              continue;
+            }
+            doneLazy.delete(t);
+            lazyTargets.add(t);
+            continue;
+          }
           // Ignore records produced by our own proxy writes — same guard the
           // src/srcset branch applies above.
           if (hasRewriteableUrl(t.getAttribute(m.attributeName), m.attributeName === "data-srcset",
@@ -1387,19 +1474,103 @@
   // An identical snapshot skips the storage write, which would otherwise echo a
   // storage.onChanged event into every other open tab.
   let lastMirroredKey = null;
+  // Exact raw snapshot last observed in storage.local. Keep this separate from
+  // the normalized write-deduplication key so a failed write can invalidate
+  // only the stale value this script actually saw, never a newer mirror.
+  let lastObservedMirrorKey = null;
+  let mirrorWriteGeneration = 0;
+  const LOCAL_MIRROR_WRITE_TIMEOUT_MS = 5000;
   const mirrorKey = snapshot => JSON.stringify(snapshot, Object.keys(snapshot).sort());
+  const mirrorFingerprint = snapshot =>
+    snapshot && typeof snapshot === "object" && !Array.isArray(snapshot)
+      ? mirrorKey(snapshot)
+      : null;
   function writeMirror() {
     if (!opts) return;
     const key = mirrorKey(opts);
     if (key === lastMirroredKey) return;
+    const previousObservedKey = lastObservedMirrorKey;
     lastMirroredKey = key;
+    const generation = ++mirrorWriteGeneration;
+    let settled = false;
+    let watchdog;
+    const finish = success => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(watchdog);
+      // A newer snapshot may already have replaced this write's dedupe key.
+      if (generation !== mirrorWriteGeneration) return;
+      if (success) {
+        lastObservedMirrorKey = key;
+      } else if (lastMirroredKey === key) {
+        lastMirroredKey = null;
+      }
+    };
+    const handleWriteFailure = errorMessage => {
+      if (errorMessage) {
+        console.warn("[Bandwidth Saver] Failed to write content settings mirror:", errorMessage);
+      }
+      // A valid but stale mirror would be trusted by the next tab, preventing
+      // its sync-storage fallback. Re-read before removing, and remove only if
+      // the value is still the exact snapshot observed before this write.
+      // This avoids deleting a newer mirror written by another extension context.
+      try {
+        chrome.storage.local.get({ bhOpts: null }, current => {
+          if (settled || generation !== mirrorWriteGeneration) return;
+          const currentKey = mirrorFingerprint(current?.bhOpts);
+          if (currentKey === key) {
+            // The write may have committed despite a reported error, or another
+            // context may already have supplied the requested snapshot.
+            lastObservedMirrorKey = currentKey;
+            finish(true);
+            return;
+          }
+          if (previousObservedKey === null || currentKey !== previousObservedKey) {
+            // The mirror changed independently, or its prior value was unknown.
+            // Leave it untouched and allow a later settings event to retry.
+            lastObservedMirrorKey = currentKey;
+            finish(false);
+            return;
+          }
+          try {
+            chrome.storage.local.remove("bhOpts", () => {
+              if (settled || generation !== mirrorWriteGeneration) return;
+              const removeError = chrome.runtime.lastError?.message || "";
+              if (removeError) {
+                console.warn("[Bandwidth Saver] Failed to invalidate stale content settings mirror:", removeError);
+              } else {
+                lastObservedMirrorKey = null;
+              }
+              finish(false);
+            });
+          } catch (removeError) {
+            console.warn("[Bandwidth Saver] Failed to invalidate stale content settings mirror:", removeError);
+            finish(false);
+          }
+        });
+      } catch {
+        finish(false);
+      }
+    };
+    // Some Chromium forks silently drop storage callbacks. Do not let an
+    // unconfirmed mirror write suppress a later retry indefinitely.
+    watchdog = setTimeout(() => {
+      if (generation === mirrorWriteGeneration && lastMirroredKey === key) {
+        console.warn("[Bandwidth Saver] Content settings mirror write timed out.");
+      }
+      finish(false);
+    }, LOCAL_MIRROR_WRITE_TIMEOUT_MS);
     try {
       chrome.storage.local.set({ bhOpts: opts }, () => {
-        // A failed write must not be remembered as the mirror's current value.
-        if (chrome.runtime.lastError) lastMirroredKey = null;
+        const writeError = chrome.runtime.lastError?.message || "";
+        if (writeError) {
+          handleWriteFailure(writeError);
+          return;
+        }
+        finish(true);
       });
-    } catch {
-      lastMirroredKey = null;
+    } catch (error) {
+      handleWriteFailure(error?.message || String(error));
     }
   }
 
@@ -1463,6 +1634,7 @@
       if (destroyed || initialSettingsRead !== settingsReadGeneration) return;
       const error = chrome.runtime.lastError?.message || "";
       const mirror = d?.bhOpts;
+      lastObservedMirrorKey = mirrorFingerprint(mirror);
       if (!error && isSettingsMirror(mirror)) {
         applyStoredSettings(mirror);
         if (Object.keys(mirror).some(key =>
@@ -1497,12 +1669,19 @@
   chrome.storage.onChanged.addListener((changes, area) => {
     if (destroyed) return;
     if (area === "local" && changes.bhOpts) {
+      // A committed mirror change supersedes any pending write watchdog and
+      // confirms that the dedupe key must follow the value now in storage.
+      mirrorWriteGeneration++;
       // Invalidate in-flight reads even when this is an echo of our own
       // fallback mirror write; an older sync snapshot must never win later.
       settingsReadGeneration++;
       const mirror = changes.bhOpts.newValue;
+      lastObservedMirrorKey = mirrorFingerprint(mirror);
       if (!isSettingsMirror(mirror)) {
         // A deleted or malformed mirror is not a complete settings snapshot.
+        // Clear the write dedupe key too, otherwise a failed prior write could
+        // suppress the sync-backed retry after this invalidation event.
+        lastMirroredKey = null;
         // Re-read sync rather than publishing defaults or spreading invalid data.
         readSyncSettings();
         return;

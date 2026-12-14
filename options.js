@@ -1,6 +1,7 @@
 import {
   DEFAULTS, markPresetButtons, normalizeQuality, normalizeSettingChanges,
-  normalizeWidth, parseDomains, pickSettings, parseTypedInteger, reloadWebTab
+  normalizeWidth, parseDomains, pickSettings, parseTypedInteger, reloadWebTab,
+  withTimeout
 } from "./defaults.js";
 
 const $ = id => document.getElementById(id);
@@ -41,6 +42,7 @@ let savedQuality = DEFAULTS.quality;
 let savedWidth   = DEFAULTS.maxWidth;
 let initialLoadPending = true;
 const initialSyncOverrides = Object.create(null);
+let initialStatsLoadPending = true;
 let initialStatsChanged = false;
 // False when the initial settings read failed. Save would then write defaults
 // over the stored quality, width and exclusion list, so it stays blocked.
@@ -157,35 +159,60 @@ function callStorage(read) {
   catch (error) { return Promise.reject(error); }
 }
 
+
 // Read the effective settings snapshot used by the interception layers. A raw
 // storage object may contain malformed primitive values; reload decisions must
 // compare against the same defaults/type filtering as the runtime consumers.
 async function readCurrentSettings() {
   try {
-    const stored = await chrome.storage.sync.get(DEFAULTS);
+    const stored = await withTimeout(
+      callStorage(() => chrome.storage.sync.get(DEFAULTS)),
+      "Settings read"
+    );
+    if (!stored || typeof stored !== "object" || Array.isArray(stored)) return null;
     return { ...DEFAULTS, ...pickSettings(stored) };
   } catch {
     return null;
   }
 }
 
-async function load() {
-  const [settingsResult, statsResult] = await Promise.allSettled([
-    callStorage(() => chrome.storage.sync.get(DEFAULTS)),
-    callStorage(() => chrome.storage.local.get({ stats: EMPTY_STATS }))
-  ]);
-  // Settings and statistics live in different storage areas. A failure in one
-  // must not replace a successful read from the other with fallback values.
-  settingsLoaded = settingsResult.status === "fulfilled";
-  const d = settingsLoaded ? settingsResult.value : DEFAULTS;
-  const s = statsResult.status === "fulfilled" ? statsResult.value : { stats: EMPTY_STATS };
-  applySettings({ ...DEFAULTS, ...pickSettings(d), ...pickSettings(initialSyncOverrides) });
+function finishInitialSettingsLoad(stored, succeeded) {
+  settingsLoaded = succeeded && !!stored && typeof stored === "object" && !Array.isArray(stored);
+  const snapshot = settingsLoaded ? stored : DEFAULTS;
+  applySettings({ ...DEFAULTS, ...pickSettings(snapshot), ...pickSettings(initialSyncOverrides) });
   // Only read during this first overlay; clear so stale entries do not
   // linger for the life of the settings tab.
   for (const k of Object.keys(initialSyncOverrides)) delete initialSyncOverrides[k];
-  if (!initialStatsChanged) renderStats(s.stats || EMPTY_STATS);
   initialLoadPending = false;
   if (!settingsLoaded) showToast("Couldn't load saved settings. Reload to edit.", "err");
+  // Settings readiness must not wait for the unrelated statistics read.
+  restoreStartupControls();
+}
+
+function load() {
+  // Start both reads together, but settle each independently. A stalled stats
+  // request must never keep the settings controls disabled after settings load.
+  withTimeout(
+    callStorage(() => chrome.storage.sync.get(DEFAULTS)),
+    "Settings read"
+  ).then(
+    stored => finishInitialSettingsLoad(stored, true),
+    () => finishInitialSettingsLoad(DEFAULTS, false)
+  );
+
+  withTimeout(
+    callStorage(() => chrome.storage.local.get({ stats: EMPTY_STATS })),
+    "Statistics read"
+  ).then(
+    stats => {
+      if (!initialStatsChanged) renderStats(stats?.stats || EMPTY_STATS);
+      initialStatsLoadPending = false;
+    },
+    () => {
+      if (!initialStatsChanged) renderStats(EMPTY_STATS);
+      initialStatsLoadPending = false;
+    }
+  );
 }
 function restoreStartupControls() {
   startupControls.forEach(control => {
@@ -193,7 +220,7 @@ function restoreStartupControls() {
   });
   if (!settingsLoaded) saveBtn.disabled = true;
 }
-load().then(restoreStartupControls, restoreStartupControls);
+load();
 
 // Keep the page synchronized with changes made in the popup, reset flows, or
 // service-worker statistics flushes while this tab remains open.
@@ -224,7 +251,7 @@ chrome.storage.onChanged.addListener((changes, area) => {
       setWidthUI(savedWidth, { keepTypedValue: true });
     }
   } else if (area === "local" && changes.stats) {
-    if (initialLoadPending) initialStatsChanged = true;
+    if (initialStatsLoadPending) initialStatsChanged = true;
     renderStats(changes.stats.newValue || {});
   }
 });
@@ -405,7 +432,9 @@ async function resetStats() {
     const result = await chrome.runtime.sendMessage({ type: "BW_RESET_STATS" });
     if (!result?.ok) throw new Error(result?.error || "The service worker could not reset statistics.");
     // Only the statistics changed; a full load() would also overwrite any
-    // unsaved edits in the settings form.
+    // unsaved edits in the settings form. Ignore any older startup read that
+    // may still be pending so it cannot resurrect the pre-reset totals.
+    initialStatsChanged = true;
     renderStats();
     showToast("Stats cleared");
   } catch {

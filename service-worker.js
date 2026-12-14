@@ -93,10 +93,30 @@ function isValidDnrDomain(host) {
     host.split(".").every(label => label.length <= 63);
 }
 
+// DNR domain conditions already match each listed domain's subdomains, so an
+// entry covered by another entry (www.example.com under example.com) adds
+// nothing and only enlarges every generated rule. Keep the broadest entries.
+function dropCoveredDomains(domains) {
+  const domainSet = new Set(domains);
+  return domains.filter(domain => {
+    // Check only label-boundary suffixes. DNR treats a parent domain as
+    // covering every subdomain, so a set lookup avoids comparing each entry
+    // with every other entry while preserving the input order.
+    for (let dot = domain.indexOf("."); dot !== -1; dot = domain.indexOf(".", dot + 1)) {
+      if (domainSet.has(domain.slice(dot + 1))) return false;
+    }
+    return true;
+  });
+}
+
 // Stable serialization (sorted object keys). Used to decide whether a settings
 // mirror or a DNR ruleset actually changed before writing it again.
 function canonicalJson(value) {
-  if (Array.isArray(value)) return "[" + value.map(canonicalJson).join(",") + "]";
+  // Match JSON.stringify: an undefined array entry is serialized as null, not
+  // as an empty slot (which would produce invalid text such as "[1,]").
+  if (Array.isArray(value)) {
+    return "[" + value.map(item => item === undefined ? "null" : canonicalJson(item)).join(",") + "]";
+  }
   if (value && typeof value === "object") {
     return "{" + Object.keys(value).sort()
       .filter(k => value[k] !== undefined)
@@ -221,15 +241,76 @@ function mirrorToLocal() {
             return;
           }
           const readError = chrome.runtime.lastError?.message || "";
+          const previousMirror = current?.bhOpts;
+          const previousMirrorKey = !readError && previousMirror &&
+            typeof previousMirror === "object" && !Array.isArray(previousMirror)
+              ? canonicalJson(previousMirror)
+              : null;
           if (!readError && current && canonicalJson(current.bhOpts) === canonicalJson(settings)) {
             finish();
             return;
           }
           chrome.storage.local.set({ bhOpts: settings }, function() {
+            const writeError = chrome.runtime.lastError?.message || "";
             // A write callback can arrive after its watchdog and a newer mirror
             // have completed. Re-read sync so a late old write cannot be final.
             if (settled || generation !== mirrorGeneration) {
               mirrorToLocal();
+              return;
+            }
+            if (writeError) {
+              console.warn("[Bandwidth Saver] Failed to write settings mirror:", writeError);
+              // A content script or another worker pass may have committed a
+              // newer mirror while this write was in flight. Re-read and only
+              // remove the exact prior snapshot when it is still present; never
+              // delete a concurrent value merely because this write failed.
+              if (previousMirrorKey === null) {
+                finish();
+                return;
+              }
+              try {
+                chrome.storage.local.get({ bhOpts: null }, function(latest) {
+                  if (settled || generation !== mirrorGeneration) {
+                    mirrorToLocal();
+                    return;
+                  }
+                  const verifyError = chrome.runtime.lastError?.message || "";
+                  if (verifyError) {
+                    console.warn("[Bandwidth Saver] Failed to verify settings mirror after write error:", verifyError);
+                    finish();
+                    return;
+                  }
+                  const latestMirror = latest?.bhOpts;
+                  const latestMirrorKey = latestMirror && typeof latestMirror === "object" && !Array.isArray(latestMirror)
+                    ? canonicalJson(latestMirror)
+                    : null;
+                  if (latestMirrorKey === canonicalJson(settings) || latestMirrorKey !== previousMirrorKey) {
+                    // The desired value is already present, or another context
+                    // changed the mirror. Preserve it and release this pass.
+                    finish();
+                    return;
+                  }
+                  try {
+                    chrome.storage.local.remove("bhOpts", function() {
+                      const removeError = chrome.runtime.lastError?.message || "";
+                      if (removeError) {
+                        console.warn("[Bandwidth Saver] Failed to invalidate stale settings mirror:", removeError);
+                      }
+                      if (settled || generation !== mirrorGeneration) {
+                        mirrorToLocal();
+                        return;
+                      }
+                      finish();
+                    });
+                  } catch (error) {
+                    console.warn("[Bandwidth Saver] Failed to invalidate stale settings mirror:", error);
+                    finish();
+                  }
+                });
+              } catch (error) {
+                console.warn("[Bandwidth Saver] Failed to verify settings mirror after write error:", error);
+                finish();
+              }
               return;
             }
             finish();
@@ -293,6 +374,7 @@ chrome.storage.onChanged.addListener((changes, area) => {
 const ICON_PATH_ON  = { 16: "icons/icon-16.png", 32: "icons/icon-32.png", 48: "icons/icon-48.png", 128: "icons/icon-128.png" };
 const ICON_PATH_OFF = { 16: "icons/icon-16-disabled.png", 32: "icons/icon-32-disabled.png", 48: "icons/icon-48-disabled.png", 128: "icons/icon-128-disabled.png" };
 let iconGeneration = 0;
+let iconReadWatchdog = null;
 
 // Startup sequence. Runs AFTER the icon-path constants exist: updateIcon()'s
 // synchronous fallback reads them, and a fork where chrome.storage.sync.get
@@ -303,6 +385,10 @@ updateIcon();
 
 function updateIcon(enabled) {
   const generation = ++iconGeneration;
+  if (iconReadWatchdog !== null) {
+    clearTimeout(iconReadWatchdog);
+    iconReadWatchdog = null;
+  }
   const apply = on => {
     if (generation !== iconGeneration) return;
     const path = on ? ICON_PATH_ON : ICON_PATH_OFF;
@@ -316,18 +402,39 @@ function updateIcon(enabled) {
   // Callers that already know the value (storage.onChanged) skip the extra
   // storage.sync read; the startup call passes nothing and still reads sync.
   if (typeof enabled === "boolean") { apply(enabled); return; }
+
+  let settled = false;
+  let watchdog = null;
+  const finish = value => {
+    if (settled || generation !== iconGeneration) return;
+    settled = true;
+    if (watchdog !== null) clearTimeout(watchdog);
+    if (iconReadWatchdog === watchdog) iconReadWatchdog = null;
+    apply(value);
+  };
+  // Some Chromium forks silently drop storage callbacks instead of reporting
+  // lastError. Do not leave the toolbar icon stuck on a previous state forever;
+  // use the same shared default as the synchronous/reported-error fallback.
+  watchdog = setTimeout(() => {
+    if (generation !== iconGeneration || settled) return;
+    console.warn("[Bandwidth Saver] Enabled-state read for icon timed out; using the default icon.");
+    finish(DEFAULTS.enabled);
+  }, 5000);
+  iconReadWatchdog = watchdog;
+
   try {
     chrome.storage.sync.get({ enabled: DEFAULTS.enabled }, d => {
-      if (generation !== iconGeneration) return;
+      if (settled || generation !== iconGeneration) return;
       if (chrome.runtime.lastError) {
         console.warn("[Bandwidth Saver] Failed to read enabled state for icon:", chrome.runtime.lastError.message);
+        finish(DEFAULTS.enabled);
         return;
       }
       const value = d && typeof d.enabled === "boolean" ? d.enabled : DEFAULTS.enabled;
-      apply(value);
+      finish(value);
     });
   } catch {
-    apply(DEFAULTS.enabled);
+    finish(DEFAULTS.enabled);
   }
 }
 
@@ -401,7 +508,7 @@ function flushStats() {
   // whose callback merely timed out has an ambiguous outcome: storage may have
   // committed it already. Replaying that delta would double-count statistics.
   const retryBatch = function(retryDelta) {
-    if (!retryDelta || resetGenerationAtStart !== statsResetGeneration ||
+    if (resetGenerationAtStart !== statsResetGeneration ||
         statsResetPending || statsResetWriteInProgress) return;
     statsFlushFailures++;
     if (statsFlushFailures < MAX_STATS_FLUSH_FAILURES) {
@@ -638,7 +745,7 @@ function doRefreshRules(finish, generation) {
         const excluded = String(opts.excludeDomains || "").split(/[,\s]+/)
           .map(normalizeDomainToken)
           .filter(isValidDnrDomain);
-        const excludedDomainList = Array.from(new Set(excluded));
+        const excludedDomainList = dropCoveredDomains(Array.from(new Set(excluded)));
         const cspCondition = { resourceTypes: ["main_frame", "sub_frame"] };
         if (excludedDomainList.length) {
           // CSP follows the document/frame URL because content scripts decide by

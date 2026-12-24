@@ -60,6 +60,7 @@
   let dpr = 1;
   let destroyed = false; // true once the page is navigating away; stop all DOM work
   let preloadObserver = null; // declared up front; stop() references it
+  const RESTORED_ATTR = "data-bw-restored";
   const ORIGINAL_SRC_ATTR = "data-bw-original-src";
   const ORIGINAL_SRCSET_ATTR = "data-bw-original-srcset";
   const RESTORED_SRC_ATTR = "data-bw-restored-src";
@@ -78,13 +79,13 @@
   // srcset fallback before clearing the other restore markers.
   const ORIGINAL_DATA_SRCSET_ATTR = "data-bw-original-data-srcset";
   const RESTORED_STATE_ATTRS = [
-    "data-bw-restored", RESTORED_SRC_ATTR, RESTORED_SRCSET_ATTR,
+    RESTORED_ATTR, RESTORED_SRC_ATTR, RESTORED_SRCSET_ATTR,
     FAILED_PROXY_SRC_ATTR, FAILED_PROXY_SRCSET_ATTR,
     ORIGINAL_SRC_ATTR, ORIGINAL_SRCSET_ATTR, ORIGINAL_DATA_SRCSET_ATTR
   ];
 
-  const safeURL = (u, base = document.baseURI) => {
-    try { return new URL(u, base); } catch { return null; }
+  const safeURL = u => {
+    try { return new URL(u, document.baseURI); } catch { return null; }
   };
   const resolveImage = u => {
     const resolved = safeURL(u);
@@ -97,9 +98,9 @@
   // KEEP IN SYNC across defaults.js, content.js, prehook.js and service-worker.js.
   function normalizeDomainToken(token) {
     const host = String(token).toLowerCase()
-      .replace(/^https?:\/\//, "").split("/")[0]
-      .replace(/^(?:\*\.|\.+)/, "").replace(/\.+$/, "");
-    if (!host) return "";
+      .replace(/^[a-z][a-z0-9+.-]*:\/\//, "").split("/")[0]
+      .replace(/^(?:\*\.|\.)+/, "").replace(/\.+$/, "");
+    if (!host || host === "*") return "";
     try { return new URL("http://" + host).hostname.replace(/\.+$/, ""); }
     catch { return host; }
   }
@@ -180,7 +181,7 @@
   // content.js marks failed-proxy restores with data-bw-restored; those
   // originals must pass through both worlds untouched, never re-proxied.
   const isRestored = el =>
-    !!el && el.nodeType === 1 && el.getAttribute("data-bw-restored") === "1";
+    !!el && el.nodeType === 1 && el.getAttribute(RESTORED_ATTR) === "1";
 
   function sameResolvedUrl(a, b) {
     const ua = safeURL(a);
@@ -507,17 +508,16 @@
     return out;
   }
 
-  function containsProxyUrl(value, isSrcset = false) {
-    if (!value) return false;
-    const candidates = isSrcset ? parseSrcset(value).map(item => item.url) : [value];
-    return candidates.some(candidate => isProxyHost(resolveImage(candidate)?.hostname));
+  function srcsetContainsProxyUrl(srcset) {
+    if (!srcset) return false;
+    return parseSrcset(srcset).some(item => isProxyHost(resolveImage(item.url)?.hostname));
   }
 
   // True when a current srcset is the proxied form of a saved original. This
   // lets a lazy-loader's srcset copy keep its own fallback before a subsequent
   // data-srcset reassignment replaces that attribute's separate original.
   function proxySrcsetMatchesOriginal(proxyValue, originalValue) {
-    if (!containsProxyUrl(proxyValue, true) || !originalValue) return false;
+    if (!srcsetContainsProxyUrl(proxyValue) || !originalValue) return false;
     const proxies = parseSrcset(proxyValue);
     const originals = parseSrcset(originalValue);
     if (!proxies.length || proxies.length !== originals.length) return false;
@@ -778,6 +778,37 @@
     return imagePreloadKind(rel, as, type);
   }
 
+  // The URL a preload link should keep as its original. A parked placeholder
+  // (about:blank) or the proxy value this layer applied stands for the saved
+  // original. Any other current value was written by the page, possibly through
+  // a path that bypasses these hooks (Attr.value), so it is the new original and
+  // the saved one is stale. Returns null when no usable URL is known.
+  function preloadHrefOriginal(el) {
+    const current = el.getAttribute("href");
+    if (current === "about:blank") {
+      return el.getAttribute(PENDING_PRELOAD_HREF_ATTR) ||
+        el.getAttribute(ORIGINAL_PRELOAD_HREF_ATTR);
+    }
+    if (current !== null && current === el.getAttribute(APPLIED_PRELOAD_HREF_ATTR)) {
+      return el.getAttribute(ORIGINAL_PRELOAD_HREF_ATTR) || current;
+    }
+    return current;
+  }
+
+  // Same rule as preloadHrefOriginal, for responsive imagesrcset candidates. The
+  // empty string is the parking placeholder.
+  function preloadImagesrcsetOriginal(el) {
+    const current = el.getAttribute("imagesrcset");
+    if (current === "") {
+      return el.getAttribute(PENDING_PRELOAD_IMAGESRCSET_ATTR) ||
+        el.getAttribute(ORIGINAL_PRELOAD_IMAGESRCSET_ATTR);
+    }
+    if (current !== null && current === el.getAttribute(APPLIED_PRELOAD_IMAGESRCSET_ATTR)) {
+      return el.getAttribute(ORIGINAL_PRELOAD_IMAGESRCSET_ATTR) || current;
+    }
+    return current;
+  }
+
   // Called from the setAttribute patch, the link.href property patch, the
   // MutationObserver, and flushPending. Idempotent: re-running it on a link
   // whose href is already a proxy URL is a no-op.
@@ -800,10 +831,8 @@
         removeAttr.call(el, APPLIED_PRELOAD_HREF_ATTR);
         removeAttr.call(el, PENDING_PRELOAD_HREF_ATTR);
       } else {
-        const stashedHref = el.getAttribute(PENDING_PRELOAD_HREF_ATTR);
-        const savedHref = el.getAttribute(ORIGINAL_PRELOAD_HREF_ATTR);
         // decideUrl must see the ORIGINAL URL, never "about:blank".
-        const originalHref = stashedHref || savedHref || currentHref;
+        const originalHref = preloadHrefOriginal(el);
         if (originalHref && originalHref !== "about:blank") {
           applyPreloadHref(el, originalHref);
         }
@@ -817,9 +846,7 @@
       } else if (currentImagesrcset ||
                  el.hasAttribute(PENDING_PRELOAD_IMAGESRCSET_ATTR) ||
                  el.hasAttribute(ORIGINAL_PRELOAD_IMAGESRCSET_ATTR)) {
-        const stashed = el.getAttribute(PENDING_PRELOAD_IMAGESRCSET_ATTR);
-        const saved = el.getAttribute(ORIGINAL_PRELOAD_IMAGESRCSET_ATTR);
-        const original = stashed || saved || currentImagesrcset;
+        const original = preloadImagesrcsetOriginal(el);
         if (original) applyPreloadImagesrcset(el, original);
       }
       clearPendingPreload(el);
@@ -1015,12 +1042,10 @@
 
   function preparePreloadActivation(el, name, value) {
     if (!willBeImagePreloadLink(el, name, value)) return;
-    const href = el.getAttribute(PENDING_PRELOAD_HREF_ATTR) ||
-      el.getAttribute(ORIGINAL_PRELOAD_HREF_ATTR) || el.getAttribute("href");
+    const href = preloadHrefOriginal(el);
     if (href && href !== "about:blank") applyPreloadHref(el, href);
 
-    const imagesrcset = el.getAttribute(PENDING_PRELOAD_IMAGESRCSET_ATTR) ||
-      el.getAttribute(ORIGINAL_PRELOAD_IMAGESRCSET_ATTR) || el.getAttribute("imagesrcset");
+    const imagesrcset = preloadImagesrcsetOriginal(el);
     if (imagesrcset) applyPreloadImagesrcset(el, imagesrcset);
   }
 
@@ -1085,7 +1110,9 @@
           if (args.length < 1) return descriptor.value.apply(this, args);
           normalizedArgs = args.slice();
           normalizedArgs[0] = toDOMString(args[0]);
-          if (args.length > 1) normalizedArgs[1] = !!args[1];
+          // WebIDL treats an explicit undefined `force` as omitted, so toggle()
+          // must still toggle. Coercing it with !! would force removal instead.
+          if (args.length > 1 && args[1] !== undefined) normalizedArgs[1] = !!args[1];
         }
 
         // Run the same native operation against a detached probe to obtain the

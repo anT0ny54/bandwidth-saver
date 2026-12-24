@@ -104,16 +104,6 @@ function renderStats(stats = {}) {
 
 // ── Preset helpers ────────────────────────────────────────────────────────────
 
-// Highlights the preset whose value matches q (none when q matches no preset).
-// The highlight always reflects the value readQuality()/readWidth() will use.
-function highlightQuality(q) {
-  markPresetButtons(qualityPresets, "q", q);
-}
-
-function highlightWidth(w) {
-  markPresetButtons(widthPresets, "w", w);
-}
-
 // Quality: presets highlight their value, or none for custom. keepTypedValue
 // leaves a custom field alone while the user is editing it, so a change that
 // arrives from another page cannot erase their unsaved input. The highlight is
@@ -121,7 +111,7 @@ function highlightWidth(w) {
 function setQualityUI(q, { keepTypedValue = false } = {}) {
   q = Number(q);
   if (keepTypedValue && customQualityEl.value.trim() !== "") return;
-  highlightQuality(q);
+  markPresetButtons(qualityPresets, "q", q);
   customQualityEl.value = QUALITY_PRESETS.includes(q) ? "" : q;
 }
 
@@ -129,7 +119,7 @@ function setQualityUI(q, { keepTypedValue = false } = {}) {
 function setWidthUI(w, { keepTypedValue = false } = {}) {
   w = Number(w);
   if (keepTypedValue && customWidthEl.value.trim() !== "") return;
-  highlightWidth(w);
+  markPresetButtons(widthPresets, "w", w);
   customWidthEl.value = WIDTH_PRESETS.includes(w) ? "" : w;
 }
 
@@ -270,9 +260,9 @@ qualityPresets.forEach(btn => {
 customQualityEl.addEventListener("input", () => {
   const text = customQualityEl.value.trim();
   const v = parseTypedInteger(text);
-  if (Number.isSafeInteger(v) && v >= 1 && v <= 100) highlightQuality(v);
-  else if (text === "") highlightQuality(savedQuality);
-  else highlightQuality(NaN); // invalid input: save() rejects it, nothing is highlighted
+  if (Number.isSafeInteger(v) && v >= 1 && v <= 100) markPresetButtons(qualityPresets, "q", v);
+  else if (text === "") markPresetButtons(qualityPresets, "q", savedQuality);
+  else markPresetButtons(qualityPresets, "q", NaN); // invalid input: save() rejects it, nothing is highlighted
 });
 
 // ── Max-width preset buttons ──────────────────────────────────────────────────
@@ -285,9 +275,9 @@ widthPresets.forEach(btn => {
 customWidthEl.addEventListener("input", () => {
   const text = customWidthEl.value.trim();
   const v = parseTypedInteger(text);
-  if (Number.isSafeInteger(v) && v >= 0) highlightWidth(v);
-  else if (text === "") highlightWidth(savedWidth);
-  else highlightWidth(NaN);
+  if (Number.isSafeInteger(v) && v >= 0) markPresetButtons(widthPresets, "w", v);
+  else if (text === "") markPresetButtons(widthPresets, "w", savedWidth);
+  else markPresetButtons(widthPresets, "w", NaN);
 });
 
 // Any edit to the exclusion list is unsaved until save() runs.

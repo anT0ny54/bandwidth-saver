@@ -118,6 +118,47 @@ def strip_comments(s):
         i += 1
     return "".join(out)
 
+def expr_to_semicolon(src, start):
+    """Return the expression beginning at `start` up to its terminating ';'.
+
+    Strings, template literals, and comments are skipped, and a ';' only ends
+    the expression at bracket depth 0, so semicolons inside a function body
+    (e.g. `const resolveImage = u => { ...; ...; }`) do not truncate it. Regex
+    literals in the compared constants contain no quotes or unbalanced brackets.
+    """
+    depth = 0
+    quote = None
+    i, n = start, len(src)
+    while i < n:
+        ch = src[i]
+        nxt = src[i + 1] if i + 1 < n else ""
+        if quote:
+            if ch == "\\":
+                i += 2
+                continue
+            if ch == quote:
+                quote = None
+            i += 1
+            continue
+        if ch == "/" and nxt == "/":
+            end = src.find("\n", i)
+            i = n if end < 0 else end
+            continue
+        if ch == "/" and nxt == "*":
+            end = src.find("*/", i + 2)
+            i = n if end < 0 else end + 2
+            continue
+        if ch in "'\"`":
+            quote = ch
+        elif ch in "([{":
+            depth += 1
+        elif ch in ")]}":
+            depth -= 1
+        elif ch == ";" and depth == 0:
+            return src[start:i]
+        i += 1
+    return None
+
 def const_block(src, name):
     if name == "DEFAULTS":
         # This object has inline comments containing semicolons, so remove
@@ -125,12 +166,18 @@ def const_block(src, name):
         clean = strip_comments(src)
         m = re.search(r"const\s+DEFAULTS\s*=\s*(\{.*?\})\s*;", clean, re.S)
         return m.group(1) if m else None
-    m = re.search(rf"const\s+{name}\s*=\s*(.*?);", src, re.S)
+    m = re.search(rf"const\s+{name}\s*=\s*", src)
     if not m:
+        return None
+    # Read to the statement's own terminating semicolon. The previous
+    # non-greedy regex stopped at the first ';' inside a function body, so
+    # only the start of e.g. resolveImage was compared.
+    expr = expr_to_semicolon(src, m.end())
+    if expr is None:
         return None
     # Do not parse `//` as a comment inside a quoted URL such as
     # `https://wsrv.nl/`; compare that string literal verbatim.
-    return m.group(1) if name == "WSRV_PROXY" else strip_comments(m.group(1))
+    return expr if name == "WSRV_PROXY" else strip_comments(expr)
 
 def fn_block(src, name):
     # Match the function's OWN closing brace. Ignore braces in strings and
@@ -216,10 +263,12 @@ for name, grab in (("WSRV_PROXY", const_block), ("TINY_DIM_RE", const_block),
                    ("SVG_URL_RE", const_block), ("ICON_URL_RE", const_block),
                    ("isProxyHost", const_block), ("sameOpts", const_block),
                    ("resolveImage", const_block), ("parseSrcset", fn_block),
-                   ("containsProxyUrl", fn_block),
+                   ("srcsetContainsProxyUrl", fn_block),
                    ("proxySrcsetMatchesOriginal", fn_block),
                    ("buildProxyUrl", fn_block), ("updateProxyConfig", fn_block),
-                   ("excludedHost", fn_block)):
+                   ("excludedHost", fn_block),
+                   ("preloadHrefOriginal", fn_block),
+                   ("preloadImagesrcsetOriginal", fn_block)):
     a, b = grab(content_src, name), grab(prehook_src, name)
     if a is None or b is None:
         raise SystemExit(f"ERROR: could not extract '{name}' for parity check")
@@ -268,6 +317,34 @@ if len({block for _, block in normalized_defaults}) != 1:
     details = ", ".join(label for label, _ in normalized_defaults)
     raise SystemExit(f"ERROR: shared DEFAULTS differ across {details}")
 PYPARITY
+
+# String constants shared by name between the two interception layers (the
+# settings event name, proxy URL, and the data-bw-*/data-bh-* attribute names
+# that carry restore and preload state across worlds). Each layer declares its
+# own copy, so a renamed or edited value in only one file would silently break
+# the handoff. Compare every same-named literal, and require the restored-state
+# marker in both files because the isolated and MAIN-world hooks read it.
+python3 - "$ROOT_DIR/content.js" "$ROOT_DIR/prehook.js" <<'PYCONST'
+import re, sys
+
+def string_consts(path):
+    src = open(path, encoding="utf-8").read()
+    return {m.group(1): m.group(2)
+            for m in re.finditer(r'const\s+([A-Za-z_][A-Za-z0-9_]*)\s*=\s*("[^"\n]*")\s*;', src)}
+
+content = string_consts(sys.argv[1])
+prehook = string_consts(sys.argv[2])
+for label, consts in (("content.js", content), ("prehook.js", prehook)):
+    if "RESTORED_ATTR" not in consts:
+        raise SystemExit(f"ERROR: {label} must declare RESTORED_ATTR (the shared restored-state marker)")
+shared = sorted(set(content) & set(prehook))
+if not shared:
+    raise SystemExit("ERROR: no shared string constants found between content.js and prehook.js")
+drift = [name for name in shared if content[name] != prehook[name]]
+if drift:
+    details = ", ".join(f"{n} ({content[n]} vs {prehook[n]})" for n in drift)
+    raise SystemExit(f"ERROR: shared string constant(s) differ between content.js and prehook.js: {details}")
+PYCONST
 
 ZIPFILE="$OUTDIR/bandwidth-saver-$VERSION.zip"
 SOURCE_DATE_EPOCH=1709856000

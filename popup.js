@@ -43,11 +43,6 @@ let currentIsWeb = false;
 
 const coversHost = (host, domain) => host === domain || host.endsWith(`.${domain}`);
 
-// Custom qualities should not masquerade as the closest built-in preset.
-function setActivePreset(q) {
-  markPresetButtons(presetBtns, "q", q);
-}
-
 function showNudge() {
   nudge.classList.add("show");
 }
@@ -59,7 +54,8 @@ function applyUI(d) {
   grayscaleEl.checked = !!d.grayscale;
   // Highlight the value the interception layers actually apply (truncated and
   // clamped), not the raw stored value, so a corrupt entry cannot hide the preset.
-  setActivePreset(normalizeQuality(d.quality));
+  // Highlight the applied value; a custom quality matches no preset and highlights none.
+  markPresetButtons(presetBtns, "q", normalizeQuality(d.quality));
   updateEnabledUI(!!d.enabled);
 }
 
@@ -151,14 +147,14 @@ presetBtns.forEach(btn => {
   btn.addEventListener("click", async () => {
     const quality = Number(btn.dataset.q);
     const previousQuality = normalizeQuality(state.quality);
-    setActivePreset(quality);
+    markPresetButtons(presetBtns, "q", quality);
     try {
       await chrome.storage.sync.set({ quality });
     } catch {
       // Revert to the last quality that actually reached storage. Keep state
       // current on success too, so this revert reflects the latest applied
       // preset even when the storage.onChanged echo has not arrived yet.
-      setActivePreset(normalizeQuality(state.quality));
+      markPresetButtons(presetBtns, "q", normalizeQuality(state.quality));
       return;
     }
     state.quality = quality;

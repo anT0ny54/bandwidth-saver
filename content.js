@@ -176,8 +176,8 @@
   let dataSrcsetCache = new WeakMap();
 
   // ── Helpers ────────────────────────────────────────────────────────────────
-  const safeURL = (u, base = document.baseURI) => {
-    try { return new URL(u, base); } catch { return null; }
+  const safeURL = u => {
+    try { return new URL(u, document.baseURI); } catch { return null; }
   };
   // Parse once: callers keep the returned URL object and reuse it for
   // shouldSkip(), buildProxyUrl(u.href) and rememberOriginal() — the string
@@ -204,9 +204,9 @@
   // KEEP IN SYNC across defaults.js, content.js, prehook.js and service-worker.js.
   function normalizeDomainToken(token) {
     const host = String(token).toLowerCase()
-      .replace(/^https?:\/\//, "").split("/")[0]
-      .replace(/^(?:\*\.|\.+)/, "").replace(/\.+$/, "");
-    if (!host) return "";
+      .replace(/^[a-z][a-z0-9+.-]*:\/\//, "").split("/")[0]
+      .replace(/^(?:\*\.|\.)+/, "").replace(/\.+$/, "");
+    if (!host || host === "*") return "";
     try { return new URL("http://" + host).hostname.replace(/\.+$/, ""); }
     catch { return host; }
   }
@@ -400,10 +400,9 @@
     if (srcset && el.getAttribute(ORIGINAL_SRCSET_ATTR) !== srcset) el.setAttribute(ORIGINAL_SRCSET_ATTR, srcset);
   }
 
-  function containsProxyUrl(value, isSrcset = false) {
-    if (!value) return false;
-    const candidates = isSrcset ? parseSrcset(value).map(item => item.url) : [value];
-    return candidates.some(candidate => isProxyHost(resolveImage(candidate)?.hostname));
+  function srcsetContainsProxyUrl(srcset) {
+    if (!srcset) return false;
+    return parseSrcset(srcset).some(item => isProxyHost(resolveImage(item.url)?.hostname));
   }
 
   // True when a current srcset is the proxied form of a saved original. This
@@ -419,7 +418,7 @@
   }
 
   function proxySrcsetMatchesOriginal(proxyValue, originalValue) {
-    if (!containsProxyUrl(proxyValue, true) || !originalValue) return false;
+    if (!srcsetContainsProxyUrl(proxyValue) || !originalValue) return false;
     const proxies = parseSrcset(proxyValue);
     const originals = parseSrcset(originalValue);
     if (!proxies.length || proxies.length !== originals.length) return false;
@@ -681,14 +680,36 @@
   // RESTORED_* marker, so any src/srcset value that differs from that marker is
   // a new source written by the page (for example via Attr.value, which skips
   // the MAIN-world hooks).
+  // Two URLs name the same source when they resolve to the same absolute URL.
+  // Unresolvable or empty values fall back to an exact string comparison.
+  function sameSourceUrl(a, b) {
+    if (!a || !b) return a === b;
+    const ua = resolveImage(a);
+    const ub = resolveImage(b);
+    return ua && ub ? ua.href === ub.href : a === b;
+  }
+
   function restoredSourceReassigned(el, name) {
     const isSrc = name === "src";
     const value = el.getAttribute(name);
-    // Ignore an immediate lazy-loader retry of the proxy URL that just failed,
-    // exactly as prehook.js does; re-proxying it would fail the same way.
+    // An immediate lazy-loader retry of the proxy URL that just failed is not a
+    // new source (see undoFailedProxyRetry).
     const failed = el.getAttribute(isSrc ? FAILED_PROXY_SRC_ATTR : FAILED_PROXY_SRCSET_ATTR);
-    if (failed !== null && value === failed) return false;
+    if (failed !== null && (isSrc ? sameSourceUrl(value, failed) : value === failed)) return false;
     return value !== el.getAttribute(isSrc ? RESTORED_SRC_ATTR : RESTORED_SRCSET_ATTR);
+  }
+
+  // prehook.js drops a page's retry of the failed proxy URL, so the saved original
+  // stays in place. Writes that bypass prehook (Attr.value, for example) reach this
+  // layer instead, so undo the retry here too. Otherwise the element would keep a
+  // proxy URL that already failed and never recover.
+  function undoFailedProxyRetry(el, name) {
+    const isSrc = name === "src";
+    const value = el.getAttribute(name);
+    const failed = el.getAttribute(isSrc ? FAILED_PROXY_SRC_ATTR : FAILED_PROXY_SRCSET_ATTR);
+    if (failed === null || !(isSrc ? sameSourceUrl(value, failed) : value === failed)) return;
+    const original = el.getAttribute(isSrc ? RESTORED_SRC_ATTR : RESTORED_SRCSET_ATTR);
+    if (original !== null) setIfChanged(el, name, value, original);
   }
 
   // Drops all restore state so a reused element is processed normally again.
@@ -705,11 +726,9 @@
 
   function rewriteImg(el) {
     if (!el || doneImg.has(el)) return;
-    // Only <img>/<source> are image candidates. Generic elements reach here via
-    // the data-*/style selectors; returning early keeps them out of doneImg.
-    if (el.tagName !== "IMG" && el.tagName !== "SOURCE") return;
-    // Media <source> elements never reach here (processCandidate and the mutation
-    // filter both send only <picture> sources), but keep that rule explicit.
+    // Callers pass only <img>/<source> elements. A <source> can still leave its
+    // <picture> after it was queued (a custom element's callback may move it while
+    // an earlier write in the same batch runs), so re-check it here.
     if (el.tagName === "SOURCE" && el.parentElement?.tagName !== "PICTURE") return;
     if (el.getAttribute(RESTORED_ATTR) === "1") return; // failed proxy: keep the restored original
     if (!opts?.enabled) return;
@@ -769,9 +788,9 @@
 
     // STRICT IMAGE-ONLY: data-src/data-url/etc. are ambiguous on generic
     // elements and are also used for iframe/video/script/navigation URLs.
-    // Only proxy lazy attributes when the element is an actual image source
-    // element. CSS background images are handled separately by rewriteBg().
-    if (el.tagName !== "IMG" && el.tagName !== "SOURCE") return;
+    // Callers pass only <img>/<source> elements; CSS backgrounds are handled by
+    // rewriteBg(). The <source>-outside-<picture> check below stays because a
+    // source can be moved out of <picture> after it was queued.
     // A <source> outside <picture> is a media (video/audio) source, not an
     // image candidate — never proxy its lazy attributes (parity with the
     // src/srcset hooks in prehook.js, which are PICTURE-restricted).
@@ -967,6 +986,37 @@
     el.removeAttribute(PENDING_PRELOAD_IMAGESRCSET_ATTR);
   }
 
+  // The URL a preload link should keep as its original. A parked placeholder
+  // (about:blank) or the proxy value this layer applied stands for the saved
+  // original. Any other current value was written by the page, possibly through
+  // a path that bypasses these hooks (Attr.value), so it is the new original and
+  // the saved one is stale. Returns null when no usable URL is known.
+  function preloadHrefOriginal(el) {
+    const current = el.getAttribute("href");
+    if (current === "about:blank") {
+      return el.getAttribute(PENDING_PRELOAD_HREF_ATTR) ||
+        el.getAttribute(ORIGINAL_PRELOAD_HREF_ATTR);
+    }
+    if (current !== null && current === el.getAttribute(APPLIED_PRELOAD_HREF_ATTR)) {
+      return el.getAttribute(ORIGINAL_PRELOAD_HREF_ATTR) || current;
+    }
+    return current;
+  }
+
+  // Same rule as preloadHrefOriginal, for responsive imagesrcset candidates. The
+  // empty string is the parking placeholder.
+  function preloadImagesrcsetOriginal(el) {
+    const current = el.getAttribute("imagesrcset");
+    if (current === "") {
+      return el.getAttribute(PENDING_PRELOAD_IMAGESRCSET_ATTR) ||
+        el.getAttribute(ORIGINAL_PRELOAD_IMAGESRCSET_ATTR);
+    }
+    if (current !== null && current === el.getAttribute(APPLIED_PRELOAD_IMAGESRCSET_ATTR)) {
+      return el.getAttribute(ORIGINAL_PRELOAD_IMAGESRCSET_ATTR) || current;
+    }
+    return current;
+  }
+
   function rewritePreload(el) {
     if (!el || el.tagName !== "LINK") return;
 
@@ -994,8 +1044,7 @@
       el.removeAttribute(APPLIED_PRELOAD_HREF_ATTR);
       el.removeAttribute(PENDING_PRELOAD_HREF_ATTR);
     } else {
-      const original = el.getAttribute(ORIGINAL_PRELOAD_HREF_ATTR) ||
-        el.getAttribute(PENDING_PRELOAD_HREF_ATTR) || href;
+      const original = preloadHrefOriginal(el);
       const u = original ? resolveImage(original) : null;
       if (!u || shouldSkip(u)) {
         restorePreloadHref(el);
@@ -1019,8 +1068,7 @@
       el.removeAttribute(APPLIED_PRELOAD_IMAGESRCSET_ATTR);
       el.removeAttribute(PENDING_PRELOAD_IMAGESRCSET_ATTR);
     } else {
-      const original = el.getAttribute(ORIGINAL_PRELOAD_IMAGESRCSET_ATTR) ||
-        el.getAttribute(PENDING_PRELOAD_IMAGESRCSET_ATTR) || imagesrcset;
+      const original = preloadImagesrcsetOriginal(el) || "";
       const rewritten = rewriteSrcsetValue(original, el, srcsetCache, false);
       if (rewritten !== original) {
         el.setAttribute(ORIGINAL_PRELOAD_IMAGESRCSET_ATTR, original);
@@ -1246,7 +1294,10 @@
           // Our own restore write (the saved original) is not re-proxied. A
           // different source written later on a restored element starts over.
           if (t.getAttribute(RESTORED_ATTR) === "1") {
-            if (!restoredSourceReassigned(t, m.attributeName)) continue;
+            if (!restoredSourceReassigned(t, m.attributeName)) {
+              undoFailedProxyRetry(t, m.attributeName);
+              continue;
+            }
             releaseRestoredState(t);
           }
           const isSrcset = m.attributeName === "srcset";

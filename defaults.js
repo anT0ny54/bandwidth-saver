@@ -53,9 +53,9 @@ export function pickSettings(value) {
 // KEEP IN SYNC across defaults.js, content.js, prehook.js and service-worker.js.
 function normalizeDomainToken(token) {
   const host = String(token).toLowerCase()
-    .replace(/^https?:\/\//, "").split("/")[0]
-    .replace(/^(?:\*\.|\.+)/, "").replace(/\.+$/, "");
-  if (!host) return "";
+    .replace(/^[a-z][a-z0-9+.-]*:\/\//, "").split("/")[0]
+    .replace(/^(?:\*\.|\.)+/, "").replace(/\.+$/, "");
+  if (!host || host === "*") return "";
   try { return new URL("http://" + host).hostname.replace(/\.+$/, ""); }
   catch { return host; }
 }
@@ -183,21 +183,36 @@ function callTabsApi(invoke) {
 // swallowed because the user can still reload the page manually.
 export async function reloadWebTab({ fallbackToRecent = false } = {}) {
   const isHttpUrl = url => /^https?:\/\//i.test(String(url || ""));
+  const reload = async tabId => {
+    await callTabsApi(callback => chrome.tabs.reload(tabId, {}, callback));
+  };
   try {
+    if (!fallbackToRecent) {
+      // Popup path: only the active tab can be reloaded, so ask for that tab
+      // alone instead of listing every tab in the window.
+      const activeQuery = await callTabsApi(callback =>
+        chrome.tabs.query({ active: true, currentWindow: true }, callback)
+      );
+      if (!activeQuery.ok || !Array.isArray(activeQuery.value)) return;
+      const activeTab = activeQuery.value[0];
+      if (activeTab?.id != null && isHttpUrl(activeTab.url)) {
+        await reload(activeTab.id);
+      }
+      return;
+    }
+
+    // Settings-tab path: the active tab is the settings page itself, so the
+    // full window listing is needed to choose the recent or nearest web tab.
     const query = await callTabsApi(callback =>
       chrome.tabs.query({ currentWindow: true }, callback)
     );
     if (!query.ok || !Array.isArray(query.value)) return;
     const tabs = query.value;
     const active = tabs.find(t => t.active);
-    const reload = async tabId => {
-      await callTabsApi(callback => chrome.tabs.reload(tabId, {}, callback));
-    };
     if (active?.id != null && isHttpUrl(active.url)) {
       await reload(active.id);
       return;
     }
-    if (!fallbackToRecent) return;
 
     const pages = tabs.filter(tab => tab.id != null && isHttpUrl(tab.url));
     // Use timestamps only when the API supplied one for every candidate.

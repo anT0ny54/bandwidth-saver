@@ -76,9 +76,9 @@ const ALL_RULE_IDS     = [RULE_ID_REDIRECT, RULE_ID_CSP, RULE_ID_SAVEDATA, RULE_
 // KEEP IN SYNC across defaults.js, content.js, prehook.js and service-worker.js.
 function normalizeDomainToken(token) {
   const host = String(token).toLowerCase()
-    .replace(/^https?:\/\//, "").split("/")[0]
-    .replace(/^(?:\*\.|\.+)/, "").replace(/\.+$/, "");
-  if (!host) return "";
+    .replace(/^[a-z][a-z0-9+.-]*:\/\//, "").split("/")[0]
+    .replace(/^(?:\*\.|\.)+/, "").replace(/\.+$/, "");
+  if (!host || host === "*") return "";
   try { return new URL("http://" + host).hostname.replace(/\.+$/, ""); }
   catch { return host; }
 }
@@ -112,10 +112,10 @@ function dropCoveredDomains(domains) {
 // Stable serialization (sorted object keys). Used to decide whether a settings
 // mirror or a DNR ruleset actually changed before writing it again.
 function canonicalJson(value) {
-  // Match JSON.stringify: an undefined array entry is serialized as null, not
-  // as an empty slot (which would produce invalid text such as "[1,]").
+  // Match JSON.stringify: explicit undefined values and sparse array slots
+  // are both serialized as null, rather than producing invalid JSON.
   if (Array.isArray(value)) {
-    return "[" + value.map(item => item === undefined ? "null" : canonicalJson(item)).join(",") + "]";
+    return "[" + Array.from(value, item => item === undefined ? "null" : canonicalJson(item)).join(",") + "]";
   }
   if (value && typeof value === "object") {
     return "{" + Object.keys(value).sort()
